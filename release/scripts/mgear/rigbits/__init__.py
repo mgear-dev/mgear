@@ -131,6 +131,8 @@ def addJnt(
         pyNode: The New created joint.
 
     """
+    from mgear.rigbits.gimmick_tool import core
+
     if not obj:
         oSel = pm.selected()
     else:
@@ -154,13 +156,7 @@ def addJnt(
         if grp:
             grp.add(jnt)
         else:
-            try:
-                defSet = pm.PyNode("rig_deformers_grp")
-                pm.sets(defSet, add=jnt)
-            except TypeError:
-                pm.sets(n="rig_deformers_grp")
-                defSet = pm.PyNode("rig_deformers_grp")
-                pm.sets(defSet, add=jnt)
+            core.add_to_deformers_set([jnt.longName()])
 
         jnt.setAttr("segmentScaleCompensate", False)
         jnt.setAttr("jointOrient", 0, 0, 0)
@@ -247,7 +243,7 @@ def alignToPointsLoop(points=None, loc=None, name=None, *args):
     if not loc:
         if not name:
             name = "axisCenterRef"
-        loc = pm.spaceLocator(n=name)
+        loc = pm.spaceLocator(n=name)[0]
 
     oLen = len(points)
     wPos = [0, 0, 0]
@@ -316,19 +312,7 @@ def connectLocalTransform(objects=None, s=True, r=True, t=True, *args):
             source = pm.selected()[0]
             targets = pm.selected()[1:]
 
-        for target in targets:
-            if t:
-                pm.connectAttr(
-                    source + ".translate", target + ".translate", force=True
-                )
-            if s:
-                pm.connectAttr(
-                    source + ".scale", target + ".scale", force=True
-                )
-            if r:
-                pm.connectAttr(
-                    source + ".rotate", target + ".rotate", force=True
-                )
+        attribute.connect_local_transform(source, targets, s=s, r=r, t=t)
     else:
         pm.displayWarning("Please at less select 2 objects. Source + target/s")
 
@@ -412,19 +396,33 @@ def replaceShape(source=None, targets=None, *args):
         shape = target.getShapes()
         cnx = []
         if shape:
-            cnx = shape[0].listConnections(plugs=True, c=True)
-            cnx = [[c[1], c[0].shortName()] for c in cnx]
+            raw_cnx = shape[0].listConnections(plugs=True, c=True)
+            # Store (is_destination, other_plug, shape_attr_short_name)
+            # so we can restore the correct connection direction later.
+            cnx = [
+                [c[0].plug().isDestination, c[1], c[0].shortName()]
+                for c in raw_cnx
+            ]
             # Disconnect the conexion before delete the old shape
             for s in shape:
                 for c in s.listConnections(plugs=True, c=True):
-                    pm.disconnectAttr(c[0])
+                    if c[0].plug().isDestination:
+                        pm.disconnectAttr(c[1], c[0])
+                    else:
+                        pm.disconnectAttr(c[0], c[1])
         pm.delete(shape)
         pm.parent(source2.getShapes(), target, r=True, s=True)
 
         for i, sh in enumerate(target.getShapes()):
-            # Restore shapes connections
-            for c in cnx:
-                pm.connectAttr(c[0], sh.attr(c[1]))
+            # Restore shapes connections respecting original direction.
+            for is_dst, other_plug, shape_attr in cnx:
+                try:
+                    if is_dst:
+                        pm.connectAttr(other_plug, sh.attr(shape_attr))
+                    else:
+                        pm.connectAttr(sh.attr(shape_attr), other_plug)
+                except RuntimeError:
+                    pass
             pm.rename(sh, target.name() + "_%s_Shape" % str(i))
 
         pm.delete(source2)
@@ -550,7 +548,7 @@ def addBlendedJoint(
     """Create and gimmick blended joint
 
     Create a joint that rotate 50% of the selected joint. This operation is
-    done using a pairBlend node.
+    done using a pairBlend node. See ``mgear.rigbits.gimmick_tool.core``.
 
     Args:
         oSel (None or joint, optional): If None will use the selected joints.
@@ -558,64 +556,26 @@ def addBlendedJoint(
             joint. Default is True.
         blend (float, optional): blend rotation value
         name (None, optional): Name for the blended o_node
+        select (bool, optional): Select the blended joints.
         *args: Maya's dummy
 
     Returns:
         list: blended joints list
 
     """
+    from mgear.rigbits.gimmick_tool import core
+
     if not oSel:
         oSel = pm.selected()
     elif not isinstance(oSel, list):
         oSel = [oSel]
     jnt_list = []
     for x in oSel:
-        if isinstance(x, pm.nodetypes.Joint):
-            parent = x.getParent()
-            if name:
-                bname = "blend_" + name
-            else:
-                bname = "blend_" + x.name()
-
-            jnt = pm.createNode("joint", n=bname, p=x)
-            jnt_list.append(jnt)
-            jnt.attr("radius").set(1.5)
-            pm.parent(jnt, parent)
-            o_node = pm.createNode("pairBlend")
-            o_node.attr("rotInterpolation").set(1)
-            pm.setAttr(o_node + ".weight", blend)
-            pm.connectAttr(x + ".translate", o_node + ".inTranslate1")
-            pm.connectAttr(x + ".translate", o_node + ".inTranslate2")
-            pm.connectAttr(x + ".rotate", o_node + ".inRotate1")
-
-            pm.connectAttr(o_node + ".outRotateX", jnt + ".rotateX")
-            pm.connectAttr(o_node + ".outRotateY", jnt + ".rotateY")
-            pm.connectAttr(o_node + ".outRotateZ", jnt + ".rotateZ")
-
-            pm.connectAttr(o_node + ".outTranslateX", jnt + ".translateX")
-            pm.connectAttr(o_node + ".outTranslateY", jnt + ".translateY")
-            pm.connectAttr(o_node + ".outTranslateZ", jnt + ".translateZ")
-
-            pm.connectAttr(x + ".scale", jnt + ".scale")
-
-            jnt.attr("overrideEnabled").set(1)
-            jnt.attr("overrideColor").set(17)
-
-            jnt.attr("segmentScaleCompensate").set(compScale)
-
-            try:
-                defSet = pm.PyNode("rig_deformers_grp")
-
-            except TypeError:
-                pm.sets(n="rig_deformers_grp")
-                defSet = pm.PyNode("rig_deformers_grp")
-
-            pm.sets(defSet, add=jnt)
-        else:
-            pm.displayWarning(
-                "Blended Joint can't be added to: %s. Because "
-                "is not ot type Joint" % x.name()
-            )
+        jnt = core.create_blend_joint(
+            pm.PyNode(x).longName(), blend=blend, comp_scale=compScale, name=name
+        )
+        if jnt:
+            jnt_list.append(pm.PyNode(jnt))
 
     if jnt_list and select:
         pm.select(jnt_list)
@@ -626,17 +586,21 @@ def addBlendedJoint(
 def addSupportJoint(oSel=None, select=True, *args):
     """Add an extra joint to the blended joint.
 
-    This is meant to be use with SDK for game style deformation.
+    This is meant to be use with SDK for game style deformation. See
+    ``mgear.rigbits.gimmick_tool.core``.
 
     Args:
         oSel (None or blended joint, optional): If None will use the current
             selection.
+        select (bool, optional): Select the support joints.
         *args: Mays's dummy
 
     Returns:
         list: blended joints list
 
     """
+    from mgear.rigbits.gimmick_tool import core
+
     if not oSel:
         oSel = pm.selected()
     elif not isinstance(oSel, list):
@@ -644,34 +608,9 @@ def addSupportJoint(oSel=None, select=True, *args):
 
     jnt_list = []
     for x in oSel:
-        if x.name().split("_")[0] == "blend":
-            children = [
-                item
-                for item in pm.selected()[0].listRelatives(
-                    ad=True, type="joint"
-                )
-            ]
-            i = len(children)
-            name = x.name().replace("blend", "blendSupport_%s" % str(i))
-            jnt = pm.createNode("joint", n=name, p=x)
-            jnt_list.append(jnt)
-            jnt.attr("radius").set(1.5)
-            jnt.attr("overrideEnabled").set(1)
-            jnt.attr("overrideColor").set(17)
-            try:
-                defSet = pm.PyNode("rig_deformers_grp")
-
-            except pm.MayaNodeError:
-                pm.sets(n="rig_deformers_grp")
-                defSet = pm.PyNode("rig_deformers_grp")
-
-            pm.sets(defSet, add=jnt)
-
-        else:
-            pm.displayWarning(
-                "Support Joint can't be added to: %s. Because "
-                "is not blend joint" % x.name()
-            )
+        jnt = core.create_support_joint(pm.PyNode(x).longName())
+        if jnt:
+            jnt_list.append(pm.PyNode(jnt))
 
     if jnt_list and select:
         pm.select(jnt_list)
@@ -716,3 +655,96 @@ def connect_scale_from_world_matrix(driver, driven):
         pm.connectAttr(
             dec_matrix.attr("outputScale" + axis), driven.attr("scale" + axis)
         )
+
+# Hide and lock functions
+
+
+def lock_hide_ctl(ctlList, ctl_ext="_ctl", lock_ext="_lock"):
+    """Hide shapes, lock attrs, rename, and remove from object sets.
+
+    Args:
+        ctl_list (list): Iterable of controls (MObjects or names).
+        ctl_ext (str, optional): Suffix to replace. Defaults to "_ctl".
+        lock_ext (str, optional): Replacement suffix. Defaults to "_lock".
+    """
+
+    for ctl in ctlList:
+        try:
+            if isinstance(ctl, str):
+                ctl = pm.PyNode(ctl)
+            # Hide shapes
+            for shape in ctl.getShapes():
+                shape.visibility.set(False)
+            # lock ctl attr
+            attribute.lockAttribute(ctl)
+            pm.rename(ctl, ctl.name().replace(ctl_ext, lock_ext))
+
+            # remove from grp
+            grps = ctl.listConnections(t="objectSet")
+            for grp in grps:
+                grp.remove(ctl)
+        except:
+            print("{}: not found".format(ctl))
+
+
+def show_hide_toggle(ctl, at_name, groupA, groupB, keyable=False):
+    """Create boolean attr on ctl to toggle visibility of two groups.
+
+    Args:
+        ctl (pm.DagNode|str): Control node or its name.
+        attr_name (str): Name of the toggle attribute to create.
+        group_a (list): Nodes visible when attr is True.
+        group_b (list): Nodes visible when attr is False.
+    """
+
+    # create attr
+    ctl = pm.PyNode(ctl)
+    at = attribute.addAttribute(ctl, at_name, "bool", value=True, keyable=keyable, channelBox=True)
+
+    # connect visibility group A
+    for x in groupA:
+        pm.connectAttr(at, x + ".visibility")
+
+    # reverse note
+    rever = node.createReverseNode(at)
+
+    # connect visibility group B
+    for x in groupB:
+        pm.connectAttr(rever.outputX, x + ".visibility")
+
+
+def hide_shape(obj_list, attr_name, attr_host, val=True, keyable=False):
+    """Hide shapes of given nodes using a host boolean attribute.
+
+    Args:
+        obj_list (list): Nodes (or names) whose shapes will be hidden.
+        attr_name (str): Attribute name to create/use on the host.
+        attr_host (pm.DependNode|str): Node holding the attribute.
+        val (bool, optional): Initial value. Defaults to True.
+    """
+
+    attribute.hide_shapes(obj_list, attr_name, attr_host, val, keyable)
+
+
+def hide_transform(transform_list, attr_name, attr_host, val=True, keyable=False):
+    """Hide transform nodes using a host boolean attribute.
+
+    Args:
+        transform_list (list): Transform nodes (or names) to hide.
+        attr_name (str): Attribute name to create/use on the host.
+        attr_host (pm.DependNode|str): Node holding the attribute.
+        val (bool, optional): Initial value. Defaults to True.
+    """
+
+    if not attr_host.hasAttr(attr_name):
+        attrHide = attribute.addAttribute(
+            attr_host, attr_name, "bool", val, keyable=keyable, channelBox=True
+        )
+    else:
+        attrHide = attr_host.attr(attr_name)
+
+    for part in transform_list:
+        if isinstance(part, str):
+            part = pm.PyNode(part)
+        if not part.visibility.isConnected():
+            pm.connectAttr(attrHide, part.visibility)

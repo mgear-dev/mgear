@@ -1,12 +1,16 @@
 # Stdlib imports
+import bisect
 import re
 import traceback
+from contextlib import contextmanager
 from functools import partial
 
-from .six import PY2
+PY2 = False
 
 # Maya imports
 from maya import cmds
+import maya.api.OpenMaya as om2
+import maya.mel as mel
 import mgear.pymaya as pm
 from mgear.pymaya import versions
 
@@ -21,6 +25,8 @@ from mgear.core import utils
 from mgear.core import attribute
 from mgear.core import vector
 from mgear.core.attribute import reset_selected_channels_value
+# keyable_nodes moved to core.attribute, kept here for anim tools
+from mgear.core.attribute import keyable_nodes
 from mgear.core.pickWalk import get_all_tag_children
 
 # =============================================================================
@@ -211,6 +217,930 @@ def recordNodesMatrices(nodes, desiredTime):
     return nodeToMat_dict
 
 
+def get_playback_range(start=None, end=None):
+    """Return a frame range, defaulting to the playback range.
+
+    Args:
+        start (float, optional): First frame. Default: playback start.
+        end (float, optional): Last frame. Default: playback end.
+
+    Returns:
+        tuple: ``(start, end)``.
+    """
+    if start is None:
+        start = cmds.playbackOptions(query=True, minTime=True)
+    if end is None:
+        end = cmds.playbackOptions(query=True, maxTime=True)
+    return start, end
+
+
+def record_world_matrices(nodes, start=None, end=None, status="Recording", frames=None):
+    """Read the world matrix of nodes on every frame of a range.
+
+    The current time is restored afterwards. Esc stops the recording; the
+    frames read so far are returned.
+
+    Args:
+        nodes (list): Transform names.
+        start (float, optional): First frame. Default: playback start.
+        end (float, optional): Last frame. Default: playback end.
+        status (str, optional): Progress bar text.
+        frames (list, optional): Read only these frames, in order, instead
+            of the ``start`` to ``end`` range.
+
+    Returns:
+        dict: ``{frame: [world matrix as 16 floats, one per node]}``, frames
+        as int (or as given in ``frames``).
+    """
+    if frames is None:
+        start, end = (int(round(f)) for f in get_playback_range(start, end))
+        frames = range(start, end + 1)
+    frames = list(frames)
+    paths = [utils.get_dag_path(node) for node in nodes]
+    matrices = {}
+    with utils.current_time_kept(), utils.viewport_suspended():
+        with utils.main_progress_bar(status, len(frames), True) as step:
+            for frame in frames:
+                if step("{} frame {:g}".format(status, frame)):
+                    break
+                cmds.currentTime(frame, edit=True)
+                matrices[frame] = [list(path.inclusiveMatrix()) for path in paths]
+    return matrices
+
+
+def key_world_matrices(nodes, frames, status="Keying"):
+    """Set and key world matrices on nodes, frame by frame.
+
+    Parents are set before their children on each frame, so a child lands
+    on its world matrix after its parent moved. Only the settable
+    translate, rotate and scale channels are keyed. The current time is
+    restored afterwards; Esc stops.
+
+    Args:
+        nodes (list): Transform names, matching the matrices of each frame.
+        frames (dict): ``{frame: [world matrix per node]}``, e.g. from
+            :func:`record_world_matrices`.
+        status (str, optional): Progress bar text.
+
+    Returns:
+        list: The keyed frames.
+    """
+    nodes = [cmds.ls(node, long=True)[0] for node in nodes]
+    # parents first, by DAG depth
+    order = sorted(range(len(nodes)), key=lambda index: nodes[index].count("|"))
+    plugs = [
+        "{}.{}".format(node, channel)
+        for node in nodes
+        for channel in attribute.get_unlocked_channels(node, settable=True)
+    ]
+    keyed = []
+    with utils.current_time_kept(), utils.viewport_suspended():
+        with utils.main_progress_bar(status, len(frames), True) as step:
+            for frame in sorted(frames):
+                if step("{} frame {:g}".format(status, frame)):
+                    break
+                cmds.currentTime(frame, edit=True)
+                matrices = frames[frame]
+                for index in order:
+                    cmds.xform(nodes[index], worldSpace=True, matrix=matrices[index])
+                if plugs:
+                    cmds.setKeyframe(plugs)
+                keyed.append(frame)
+    return keyed
+
+
+def get_keyframe_times(nodes):
+    """Return the sorted, unique keyframe times found on a list of nodes.
+
+    Missing nodes are ignored. All nodes are queried in a single
+    ``cmds.keyframe`` call.
+
+    Args:
+        nodes (list): Node names to query.
+
+    Returns:
+        list: Sorted unique keyframe times (float). Empty when no keyframe
+        is found.
+    """
+    nodes = cmds.ls(nodes) if nodes else []
+    if not nodes:
+        return []
+    times = cmds.keyframe(nodes, query=True, timeChange=True) or []
+    return sorted(set(times))
+
+
+def is_anim_source(node):
+    """Return True if the node is an anim curve or an anim layer blend.
+
+    Args:
+        node (str): Node name.
+
+    Returns:
+        bool: True for animCurve and animBlendNode types.
+    """
+    types = cmds.nodeType(node, inherited=True) or []
+    return "animCurve" in types or "animBlendNodeBase" in types
+
+
+# What drives a plug, see plug_state
+PLUG_FREE = "free"
+PLUG_KEYED = "keyed"
+PLUG_LAYERED = "layered"
+PLUG_DRIVEN = "driven"
+# Animation curves driven by time: keyframes. Curves driven by another
+# attribute are driven keys
+_KEY_CURVE_TYPES = (
+    om2.MFn.kAnimCurveTimeToAngular,
+    om2.MFn.kAnimCurveTimeToDistance,
+    om2.MFn.kAnimCurveTimeToUnitless,
+    om2.MFn.kAnimCurveTimeToTime,
+)
+
+
+def plug_state(plug):
+    """Tell what drives a plug, looking through unit conversions.
+
+    The one rule the pose tools share: mirror and flip, pose blends and
+    ``set_or_key`` set free plugs, key keyed and layered plugs, and leave
+    driven plugs alone.
+
+    Args:
+        plug (str or om2.MPlug): The plug, e.g. ``"ctl.translateX"``.
+
+    Returns:
+        str: ``free`` (no input), ``keyed`` (keyframes), ``layered`` (an
+            animation layer) or ``driven`` (a constraint, an expression, a
+            driven key, a character set...).
+    """
+    if not isinstance(plug, om2.MPlug):
+        selection = om2.MSelectionList()
+        selection.add(plug)
+        plug = selection.getPlug(0)
+    if not plug.isDestination:
+        return PLUG_FREE
+    source = plug.source()
+    while source.node().apiType() == om2.MFn.kUnitConversion:
+        source = om2.MFnDependencyNode(source.node()).findPlug("input", False)
+        if not source.isDestination:
+            return PLUG_DRIVEN
+        source = source.source()
+    if source.node().apiType() in _KEY_CURVE_TYPES:
+        return PLUG_KEYED
+    if om2.MFnDependencyNode(source.node()).typeName.startswith("animBlendNode"):
+        return PLUG_LAYERED
+    return PLUG_DRIVEN
+
+
+def is_animated(plug):
+    """Return True if a plug is keyed or on an animation layer.
+
+    Args:
+        plug (str): Plug name, e.g. ``"ctl.translateX"``.
+
+    Returns:
+        bool: True if animated; a driven key isn't animation.
+    """
+    return plug_state(plug) in (PLUG_KEYED, PLUG_LAYERED)
+
+
+def refresh_keyed(plugs):
+    """Update the values of plugs keyed with a value on the current frame.
+
+    Such a key doesn't change the evaluated value until the time changes,
+    so the pose wouldn't update. Dirtying the plug is enough for a plain
+    anim curve; on animation layers the layer blend nodes are dirtied too.
+
+    Args:
+        plugs (list): Plug names.
+    """
+    if not plugs:
+        return
+    dirty = list(plugs)
+    if cmds.ls(type="animLayer"):
+        seen = set()
+        pending = list(plugs)
+        while pending:
+            sources = cmds.listConnections(
+                pending.pop(),
+                source=True,
+                destination=False,
+                skipConversionNodes=True,
+                type="animBlendNodeBase",
+            )
+            for node in sources or ():
+                if node not in seen:
+                    seen.add(node)
+                    pending.append(node)
+        dirty.extend(seen)
+    cmds.dgdirty(dirty)
+
+
+def layer_base_plug(plug):
+    """Return the plug feeding the base animation of a layered attribute.
+
+    When animation layers drive the plug, the base input of the bottom
+    layer blend node is returned (``inputA``, or ``inputAX`` for rotation
+    blends). Otherwise the plug itself is returned.
+
+    Args:
+        plug (str): Attribute plug, e.g. ``"ctl.translateX"``.
+
+    Returns:
+        str: The plug to connect base animation to.
+    """
+    current = plug
+    while True:
+        inputs = (
+            cmds.listConnections(current, source=True, destination=False, plugs=True)
+            or []
+        )
+        if not inputs:
+            return current
+        node, attr = inputs[0].split(".", 1)
+        types = cmds.nodeType(node, inherited=True) or []
+        if "animBlendNodeBase" not in types or not attr.startswith("output"):
+            return current
+        current = "{}.inputA{}".format(node, attr[len("output") :])
+
+
+def move_animation_curves(source, target, attrs=None):
+    """Move the animation driving attributes of one node to another node.
+
+    Anim curves and anim layer blend nodes connected to the source
+    attributes, or to their children (e.g. ``translateX`` for
+    ``translate``), are disconnected and connected to the same attribute
+    on the target. Other connections, like constraints, are left as is.
+    When the target attribute is driven by animation layers, the
+    animation goes to the base input of the layers.
+
+    Args:
+        source (str): Node with the animation.
+        target (str): Node that receives the animation.
+        attrs (list, optional): Attribute names to move. Defaults to
+            translate, rotate and scale.
+
+    Returns:
+        list: The target plugs that received animation.
+    """
+    attrs = attrs or ("translate", "rotate", "scale")
+    moved = []
+    for attr in attrs:
+        if not cmds.attributeQuery(attr, node=source, exists=True):
+            continue
+        children = cmds.attributeQuery(attr, node=source, listChildren=True) or []
+        for name in [attr] + children:
+            source_plug = "{}.{}".format(source, name)
+            inputs = (
+                cmds.listConnections(
+                    source_plug,
+                    source=True,
+                    destination=False,
+                    plugs=True,
+                    skipConversionNodes=True,
+                )
+                or []
+            )
+            for input_plug in inputs:
+                if not is_anim_source(input_plug.split(".")[0]):
+                    continue
+                target_plug = layer_base_plug("{}.{}".format(target, name))
+                cmds.disconnectAttr(input_plug, source_plug)
+                cmds.connectAttr(input_plug, target_plug, force=True)
+                moved.append(target_plug)
+    return moved
+
+
+def set_or_key(plug, value):
+    """Set a plug, or key it at the current time when it is animated.
+
+    Plugs driven by something other than animation are left unchanged.
+
+    Args:
+        plug (str): Plug name.
+        value (object): New value.
+
+    Returns:
+        bool: True if the value was set or keyed.
+    """
+    settable, animated = _blend_plug_state(plug)
+    if animated:
+        cmds.setKeyframe(plug, value=value)
+        refresh_keyed([plug])
+        return True
+    if not settable:
+        mgear.log(
+            "{} is driven by a connection, not changed".format(plug),
+            mgear.sev_warning,
+        )
+        return False
+    cmds.setAttr(plug, value)
+    return True
+
+
+def _bracket_keys(plug, time):
+    """Return the keys of a plug strictly before and after a time.
+
+    A key on ``time`` itself is skipped.
+
+    Args:
+        plug (str): Plug name.
+        time (float): The frame.
+
+    Returns:
+        tuple: ``(prev_time, prev_value, next_time, next_value)``, or None
+            when the plug has no key on one side.
+    """
+    try:
+        data = cmds.keyframe(plug, query=True, timeChange=True, valueChange=True)
+    except RuntimeError:
+        return None
+    if not data:
+        return None
+    times = data[0::2]
+    prev_index = bisect.bisect_left(times, time) - 1
+    next_index = bisect.bisect_right(times, time)
+    if prev_index < 0 or next_index >= len(times):
+        return None
+    return (
+        times[prev_index],
+        data[2 * prev_index + 1],
+        times[next_index],
+        data[2 * next_index + 1],
+    )
+
+
+def get_tween_cache(nodes, time=None):
+    """Return the previous and next key values of the animated attributes.
+
+    Each keyable, unlocked attribute of the nodes that has keys strictly
+    before and strictly after ``time`` gives one entry. Attributes that
+    are not animated, or that miss a key on either side, are skipped.
+    Collect the cache once and pass it to :func:`apply_tween` as often as
+    needed, e.g. on every mouse move of a slider drag.
+
+    Args:
+        nodes (list): Node names.
+        time (float, optional): Frame to tween at. Defaults to the current
+            time.
+
+    Returns:
+        list: ``(plug, prev_value, next_value)`` tuples.
+    """
+    if time is None:
+        time = cmds.currentTime(query=True)
+    cache = []
+    for node in nodes:
+        for attr in cmds.listAttr(node, keyable=True, unlocked=True) or []:
+            plug = "{}.{}".format(node, attr)
+            keys = _bracket_keys(plug, time)
+            if keys:
+                cache.append((plug, keys[1], keys[3]))
+    return cache
+
+
+def apply_tween(cache, fraction, time=None):
+    """Key the tween of the cached attributes at a fraction between keys.
+
+    The keyed value is ``prev + (next - prev) * fraction``, with the
+    fraction clamped to [0, 1].
+
+    Args:
+        cache (list): ``(plug, prev_value, next_value)`` tuples from
+            :func:`get_tween_cache`.
+        fraction (float): 0 for the previous key value, 1 for the next.
+        time (float, optional): Frame to key. Defaults to the current time.
+    """
+    fraction = min(max(fraction, 0.0), 1.0)
+    apply_blend(
+        [(plug, prev, next_, True) for plug, prev, next_ in cache], fraction, time
+    )
+
+
+def _blend_plug_state(plug):
+    """Return whether a plug can be blended, and whether it is animated.
+
+    Keyed and layered plugs are keyed. Plugs without an incoming connection
+    are set. Plugs driven by anything else (constraints, expressions,
+    driven keys...) are skipped. See ``plug_state``.
+
+    Args:
+        plug (str): Plug name.
+
+    Returns:
+        tuple: ``(settable, animated)`` booleans.
+    """
+    state = plug_state(plug)
+    return state != PLUG_DRIVEN, state in (PLUG_KEYED, PLUG_LAYERED)
+
+
+def _add_blend_entry(cache, plug, a, b):
+    """Append a blend entry, unless a equals b or the plug can't be set."""
+    if abs(b - a) < 1e-9:
+        return
+    settable, animated = _blend_plug_state(plug)
+    if settable:
+        cache.append((plug, float(a), float(b), animated))
+
+
+def blend_attributes(node):
+    """Return the attributes a pose blend or a pose capture works on.
+
+    Args:
+        node (str): Node name.
+
+    Returns:
+        list: The keyable, unlocked, scalar attributes.
+    """
+    return cmds.listAttr(node, keyable=True, unlocked=True, scalar=True) or []
+
+
+def get_pose_values(nodes):
+    """Return the values of the blend attributes of nodes.
+
+    Pair it with :func:`get_buffer_cache` to blend back to the pose.
+
+    Args:
+        nodes (list): Node names.
+
+    Returns:
+        dict: ``{node: {attribute: value}}`` in node order, numeric values
+            only. Nodes without such values are left out.
+    """
+    pose = {}
+    for node in nodes:
+        values = {}
+        for attr in blend_attributes(node):
+            try:
+                value = cmds.getAttr("{}.{}".format(node, attr))
+            except (RuntimeError, ValueError):
+                continue
+            if isinstance(value, (int, float)):
+                values[attr] = value
+        if values:
+            pose[node] = values
+    return pose
+
+
+def get_default_cache(nodes):
+    """Return blend entries from the current values to the default values.
+
+    Use with :func:`apply_blend`: weight 1 puts the attributes at their
+    default value, negative weights move them away from it.
+
+    Args:
+        nodes (list): Node names.
+
+    Returns:
+        list: ``(plug, current, default, animated)`` tuples.
+    """
+    cache = []
+    for node in nodes or []:
+        if not cmds.objExists(node):
+            continue
+        for attr in blend_attributes(node):
+            plug = "{}.{}".format(node, attr)
+            try:
+                default = cmds.attributeQuery(attr, node=node, listDefault=True)
+                current = cmds.getAttr(plug)
+            except (RuntimeError, ValueError):
+                continue
+            if not default or not isinstance(current, (int, float)):
+                continue
+            _add_blend_entry(cache, plug, current, default[0])
+    return cache
+
+
+def get_mirror_cache(nodes):
+    """Return blend entries from the current values to the mirrored values.
+
+    Each control gets the values of its mirror control, with the same
+    channels and inversions as :func:`mirror_controls`. Center controls
+    mirror onto themselves. All the values are read before any value is
+    set, so left and right controls can be blended together.
+
+    Args:
+        nodes (list): Control names.
+
+    Returns:
+        list: ``(plug, current, mirrored, animated)`` tuples.
+    """
+    if not nodes:
+        return []
+    names = cmds.ls([str(n) for n in nodes], long=True, type="transform") or []
+    fn_cache = {}
+    channels = {}
+    swapped_attrs = {}
+    cache = []
+    for name in names:
+        try:
+            source = get_mirror_target_name(name)
+            if source is None:
+                continue
+            for target_attr, target_plug, current, value in _mirror_values(
+                source, name, fn_cache, channels, swapped_attrs
+            ):
+                if target_plug.isKeyable:
+                    _add_blend_entry(
+                        cache, "{}.{}".format(name, target_attr), current, value
+                    )
+        except Exception as e:
+            mgear.log(
+                "Mirror blend: skipped {}: {}".format(name.split("|")[-1], e),
+                mgear.sev_warning,
+            )
+    return cache
+
+
+def get_buffer_cache(values):
+    """Return blend entries from the current values to stored values.
+
+    Args:
+        values (dict): ``{node: {attribute: value}}``, e.g. a stored pose
+            mapped onto the nodes to blend.
+
+    Returns:
+        list: ``(plug, current, stored, animated)`` tuples. Missing nodes
+            and attributes, and locked or non keyable ones, are skipped.
+    """
+    fn_cache = {}
+    cache = []
+    for node, attrs in (values or {}).items():
+        if not cmds.objExists(node):
+            continue
+        fn = _get_dependency_node(node, fn_cache)
+        for attr, value in attrs.items():
+            try:
+                plug = fn.findPlug(attr, False)
+            except RuntimeError:
+                continue
+            if plug.isLocked or not plug.isKeyable:
+                continue
+            current = _plug_value(plug)
+            if current is not None:
+                _add_blend_entry(cache, "{}.{}".format(node, attr), current, value)
+    return cache
+
+
+def get_push_cache(nodes, time=None):
+    """Return blend entries from the in-between to the current values.
+
+    The in-between is the linear interpolation in time between the keys
+    strictly before and after ``time``. Use with :func:`apply_blend`:
+    weight 0 pulls back to the in-between, 1 keeps the current value and
+    2 doubles the difference. Attributes without keys on both sides are
+    skipped.
+
+    Args:
+        nodes (list): Node names.
+        time (float, optional): Frame. Defaults to the current time.
+
+    Returns:
+        list: ``(plug, in_between, current, True)`` tuples.
+    """
+    if time is None:
+        time = cmds.currentTime(query=True)
+    cache = []
+    for node in nodes or []:
+        for attr in cmds.listAttr(node, keyable=True, unlocked=True) or []:
+            plug = "{}.{}".format(node, attr)
+            keys = _bracket_keys(plug, time)
+            if not keys:
+                continue
+            t0, v0, t1, v1 = keys
+            in_between = v0 + (v1 - v0) * (time - t0) / (t1 - t0)
+            current = cmds.getAttr(plug, time=time)
+            if abs(current - in_between) >= 1e-9:
+                cache.append((plug, float(in_between), float(current), True))
+    return cache
+
+
+def apply_blend(cache, weight, time=None):
+    """Write the blend of cached attributes at a weight.
+
+    The written value is ``a + (b - a) * weight``; the weight is not
+    clamped, so values below 0 or above 1 exaggerate. Animated plugs are
+    keyed, the others are set.
+
+    Args:
+        cache (list): ``(plug, a, b, animated)`` tuples, e.g. from
+            :func:`get_default_cache`.
+        weight (float): 0 for ``a``, 1 for ``b``.
+        time (float, optional): Frame to key. Defaults to the current time.
+    """
+    if time is None:
+        time = cmds.currentTime(query=True)
+    keyed = []
+    for plug, a, b, animated in cache:
+        value = a + (b - a) * weight
+        if animated:
+            cmds.setKeyframe(plug, time=time, value=value)
+            keyed.append(plug)
+        else:
+            try:
+                cmds.setAttr(plug, value)
+            except RuntimeError:
+                continue
+    refresh_keyed(keyed)
+
+
+def get_timeline_range():
+    """Return the range highlighted on the time slider.
+
+    Returns:
+        tuple: ``(start, end)`` frames, end included, or None when no range
+            is highlighted or there is no time slider (batch mode).
+    """
+    slider = mel.eval("global string $gPlayBackSlider; $_tmp = $gPlayBackSlider")
+    if not slider or not cmds.timeControl(slider, exists=True):
+        return None
+    if not cmds.timeControl(slider, query=True, rangeVisible=True):
+        return None
+    start, end = cmds.timeControl(slider, query=True, rangeArray=True)
+    # the range array end is exclusive
+    return start, end - 1
+
+
+def has_selected_keys():
+    """Return True when keys are selected (Graph Editor or Dope Sheet).
+
+    Returns:
+        bool: The key selection state.
+    """
+    return bool(cmds.keyframe(query=True, selected=True, name=True))
+
+
+def _nudge_moved_times(curve, times, moved, offset, ripple):
+    """Return the key times of a curve that a nudge moves.
+
+    Args:
+        curve (str): Anim curve name, for the error message.
+        times (list): All key times of the curve.
+        moved (list): Key times picked to move.
+        offset (float): Nudge in frames.
+        ripple (bool): Also move the keys after the moved ones.
+
+    Returns:
+        list: The sorted key times to move.
+
+    Raises:
+        ValueError: When a moved key would land on or pass a key that does
+            not move.
+    """
+    moved = set(moved)
+    if ripple:
+        last = max(moved)
+        moved.update(t for t in times if t > last)
+    unmoved = sorted(t for t in times if t not in moved)
+    for t in moved:
+        # the unmoved key nearest to t in the nudge direction
+        if offset > 0:
+            index = bisect.bisect_right(unmoved, t)
+            blocked = index < len(unmoved) and unmoved[index] <= t + offset
+        else:
+            index = bisect.bisect_left(unmoved, t) - 1
+            blocked = index >= 0 and unmoved[index] >= t + offset
+        if blocked:
+            raise ValueError(
+                "Nudge blocked: keys of {} would overlap other keys".format(curve)
+            )
+    return sorted(moved)
+
+
+def nudge_keys(nodes, start, end, offset, ripple=False, attributes=None):
+    """Move the keys of nodes inside a frame range in time.
+
+    Nothing moves when a key would land on or pass a key that does not
+    move: Maya would clamp it to a sub-frame time or reorder the curve.
+
+    Args:
+        nodes (list): Node names.
+        start (float): First frame of the keys to move.
+        end (float): Last frame of the keys to move, included.
+        offset (float): Frames to move by, negative to move back.
+        ripple (bool, optional): Also move every later key of the curves.
+        attributes (list, optional): Only move the keys of these
+            attributes.
+
+    Returns:
+        int: Number of moved keys.
+
+    Raises:
+        ValueError: When the nudge is blocked by other keys.
+    """
+    if not offset or not nodes:
+        return 0
+    if attributes:
+        targets = ["{}.{}".format(n, a) for n in nodes for a in attributes]
+        targets = [t for t in targets if cmds.objExists(t)]
+    else:
+        targets = list(nodes)
+    curves = cmds.keyframe(targets, query=True, name=True) if targets else None
+    plan = []
+    for curve in dict.fromkeys(curves or []):
+        times = cmds.keyframe(curve, query=True, timeChange=True) or []
+        picked = [t for t in times if start - 1e-6 <= t <= end + 1e-6]
+        if picked:
+            moved = _nudge_moved_times(curve, times, picked, offset, ripple)
+            plan.append((curve, moved))
+    for curve, moved in plan:
+        cmds.keyframe(
+            curve,
+            edit=True,
+            relative=True,
+            timeChange=offset,
+            time=(moved[0], moved[-1]),
+            option="over",
+        )
+    return sum(len(moved) for _curve, moved in plan)
+
+
+def nudge_selected_keys(offset, ripple=False):
+    """Move the selected keys in time, keeping them selected.
+
+    Same rules as :func:`nudge_keys`.
+
+    Args:
+        offset (float): Frames to move by, negative to move back.
+        ripple (bool, optional): Also move every later key of the curves.
+
+    Returns:
+        int: Number of moved keys.
+
+    Raises:
+        ValueError: When the nudge is blocked by other keys.
+    """
+    curves = cmds.keyframe(query=True, selected=True, name=True) or []
+    if not offset or not curves:
+        return 0
+    plan = []
+    for curve in dict.fromkeys(curves):
+        times = cmds.keyframe(curve, query=True, timeChange=True) or []
+        selected = cmds.keyframe(curve, query=True, selected=True, timeChange=True)
+        moved = _nudge_moved_times(curve, times, selected, offset, ripple)
+        last_selected = max(selected)
+        tail = [t for t in moved if t > last_selected]
+        plan.append((curve, moved, tail))
+    for curve, _moved, tail in plan:
+        if tail:
+            cmds.selectKey(curve, add=True, time=(tail[0], tail[-1]))
+    cmds.keyframe(edit=True, relative=True, timeChange=offset, option="over")
+    for curve, _moved, tail in plan:
+        if tail:
+            cmds.selectKey(
+                curve, remove=True, time=(tail[0] + offset, tail[-1] + offset)
+            )
+    return sum(len(moved) for _curve, moved, _tail in plan)
+
+
+def get_world_matrices(nodes):
+    """Return the world matrix of nodes on the current frame.
+
+    Args:
+        nodes (list): Transform names.
+
+    Returns:
+        list: One world matrix (16 floats) per node, in order, as used by
+            :func:`key_world_matrices`.
+    """
+    return [list(utils.get_dag_path(node).inclusiveMatrix()) for node in nodes]
+
+
+def get_play_every_frame():
+    """Return True when playback evaluates every frame.
+
+    Returns:
+        bool: True for "Play every frame".
+    """
+    return cmds.playbackOptions(query=True, playbackSpeed=True) == 0
+
+
+def set_play_every_frame(enabled=True):
+    """Set playback to evaluate every frame, or to real time.
+
+    Args:
+        enabled (bool, optional): True for "Play every frame", False for
+            real time.
+    """
+    cmds.playbackOptions(playbackSpeed=0 if enabled else 1)
+
+
+def bake_attributes(
+    nodes,
+    attrs=None,
+    start=None,
+    end=None,
+    sample=1,
+    preroll=0,
+    destination_layer=None,
+):
+    """Bake attributes over a frame range as a simulation.
+
+    Keys outside the range are kept. The viewport is suspended while
+    baking. For simulations (springs, dynamics), ``preroll`` frames before
+    ``start`` and the start frame are evaluated one by one first, so the
+    bake continues a settled simulation instead of restarting it. No keys
+    are written before ``start``.
+
+    Args:
+        nodes (list): Node names, or full plugs (``node.attr``) when
+            ``attrs`` is None.
+        attrs (list, optional): Attribute names to bake on every node.
+            When None, ``nodes`` must be plugs.
+        start (float, optional): First frame. Defaults to the playback
+            start.
+        end (float, optional): Last frame. Defaults to the playback end.
+        sample (float, optional): Bake every ``sample`` frames.
+        preroll (int, optional): Frames evaluated before ``start``.
+        destination_layer (str, optional): Animation layer receiving the
+            keys, created as an override layer when missing. The existing
+            curves are kept on the base layer.
+
+    Returns:
+        bool: True if something was baked.
+    """
+    if not nodes:
+        return False
+    start, end = get_playback_range(start, end)
+    nodes = list(nodes)
+    plugs = (
+        ["{}.{}".format(node, attr) for node in nodes for attr in attrs]
+        if attrs
+        else nodes
+    )
+    kwargs = {"attribute": list(attrs)} if attrs else {}
+    if destination_layer:
+        if not cmds.animLayer(destination_layer, query=True, exists=True):
+            cmds.animLayer(destination_layer, override=True)
+        # bakeResults adds the plugs to the layer: adding them first would
+        # cut their driving connections and bake a constant value
+        kwargs["destinationLayer"] = destination_layer
+    with utils.viewport_suspended():
+        # simulations only compute when read: pull every frame in order
+        for frame in range(int(start) - max(0, int(preroll)), int(start) + 1):
+            cmds.currentTime(frame, edit=True)
+            cmds.dgeval(plugs)
+        cmds.bakeResults(
+            nodes,
+            time=(start, end),
+            simulation=True,
+            sampleBy=sample,
+            oversamplingRate=1,
+            disableImplicitControl=True,
+            preserveOutsideKeys=True,
+            sparseAnimCurveBake=False,
+            removeBakedAttributeFromLayer=False,
+            removeBakedAnimFromLayer=False,
+            bakeOnOverrideLayer=False,
+            minimizeRotation=True,
+            controlPoints=False,
+            shape=False,
+            **kwargs,
+        )
+    return True
+
+
+def new_time_editor_track():
+    """Add a track to the active Time Editor composition.
+
+    A composition is created when the scene has none.
+
+    Returns:
+        str: The track, as ``"composition:index"``.
+    """
+    try:
+        composition = cmds.timeEditorComposition(query=True, active=True)
+    except RuntimeError:
+        composition = None
+    if not composition:
+        composition = cmds.timeEditorComposition("Composition1")
+    index = cmds.timeEditorTracks(composition, edit=True, addTrack=-1)
+    return "{}:{}".format(composition, index)
+
+
+def add_time_editor_clip(name, nodes, start, track=None):
+    """Move the animation of nodes into a Time Editor clip.
+
+    The keys leave the scene and play from the clip.
+
+    Args:
+        name (str): Clip name; the animation source is named after it.
+        nodes (list): Animated nodes.
+        start (float): Clip start frame.
+        track (str, optional): Track, see :func:`new_time_editor_track`.
+            Default: a new track.
+
+    Returns:
+        int: The clip id.
+    """
+    track = track or new_time_editor_track()
+    with utils.keep_selection():
+        cmds.select(nodes, replace=True)
+        source = cmds.timeEditorAnimSource(name, addSelectedObjects=True)
+    return cmds.timeEditorClip(
+        "{}_clip".format(name), animSource=source, startTime=start, track=track
+    )
+
+
 def getRootNode():
     """Returns the root node from a selected node
 
@@ -244,18 +1174,19 @@ def getControlers(model, gSuffix=CTRL_GRP_SUFFIX):
     """Get thr controlers from the set
 
     Args:
-        model (PyNode): Rig root
+        model (PyNode or str): Rig root
         gSuffix (str, optional): set suffix
 
     Returns:
-        list: The members of the group
+        list: The members of the group, None when the rig has no such set
     """
     try:
-        ctl_set = pm.PyNode(model.name() + gSuffix)
+        ctl_set = pm.PyNode(pm.PyNode(model).name() + gSuffix)
         members = ctl_set.members()
 
         return members
-    except TypeError:
+    except (TypeError, pm.MayaNodeError):
+        # no set with this suffix on the rig
         return None
 
 
@@ -370,6 +1301,182 @@ def get_host_from_node(control):
     namespace = getNamespace(control).split("|")[-1]
     host = cmds.getAttr("{}.uiHost".format(control))
     return "{}:{}".format(namespace, host)
+
+
+# Rig queries -----------------------------------------------------------------
+# Control roles moved by a space switch when the attribute token is not a
+# control role itself. i.e: the "elbowref" attribute moves the "mid" control
+SPACE_CONTROL_MAP = {
+    "elbow": ("mid",),
+    "rot": ("orbit", "fk0"),
+    "knee": ("mid",),
+    "ik": ("headIK",),
+    "head": ("headFree",),
+}
+
+
+# Moved to mgear.core.dag, kept for the callers of this module
+_find_rig_root_path = dag.find_rig_root_path
+
+
+def find_rig_root(node):
+    """Find the rig top node of the given node.
+
+    Walks up the hierarchy, starting with the node itself, to the first node
+    with an ``is_rig`` attribute. Nodes in the controllers_org group and
+    control buffers are skipped. Works with rigs parented under other groups.
+
+    Args:
+        node (str): Any node of the rig.
+
+    Returns:
+        str: Short name of the rig top node (with namespace), None if not
+            found.
+    """
+    path = _find_rig_root_path(node)
+    if not path:
+        return None
+    return path.split("|")[-1]
+
+
+def _get_ctl_role(control):
+    """Get the ctl_role value of a control.
+
+    Args:
+        control (str): Control name.
+
+    Returns:
+        str: The role, None if the control has no role attribute.
+    """
+    if not cmds.attributeQuery("ctl_role", node=control, exists=True):
+        return None
+    return cmds.getAttr("{}.ctl_role".format(control))
+
+
+def parse_space_attr(attr):
+    """Split a space switch attribute name in component name and token.
+
+    The token is the last name part without its "ref" suffix. i.e:
+    "arm_ikref" gives ("arm", "ik"), "neck_head_ref" gives ("neck_head", "")
+
+    Args:
+        attr (str): Space switch attribute name.
+
+    Returns:
+        tuple: Component attribute name and control token.
+    """
+    parts = attr.split("_")
+    token = parts[-1].split("ref")[0].split("Ref")[0]
+    return "_".join(parts[:-1]) or parts[0], token
+
+
+def get_space_switch_targets(ui_host, attr, control_map=None, fallback_role=None):
+    """Get the controls moved by a space switch attribute.
+
+    The components sharing the attribute are found with the
+    ``<attr_name>_id*_ctl_cnx`` attributes of the ui host. For each component
+    the control whose role matches the attribute token (or a role mapped to
+    it in control_map) is used. When none matches, all the component
+    controls are used, filtered by fallback_role if given. A ``follow``
+    attribute without components resolves to the ui host itself.
+
+    Args:
+        ui_host (str): Node with the space switch attribute.
+        attr (str): Space switch attribute name. i.e: "arm_ikref"
+        control_map (dict, optional): Attribute token to control roles.
+            Defaults to SPACE_CONTROL_MAP.
+        fallback_role (str, optional): Role used to filter the controls of a
+            component without a token match.
+
+    Returns:
+        list: Control names without namespace.
+    """
+    if control_map is None:
+        control_map = SPACE_CONTROL_MAP
+    attr_name, token = parse_space_attr(attr)
+    criteria = attr_name + "_id*_ctl_cnx"
+    cnx_attrs = cmds.listAttr(ui_host, userDefined=True, string=criteria) or []
+
+    targets = []
+    for cnx_attr in cnx_attrs:
+        controls = cmds.listConnections("{}.{}".format(ui_host, cnx_attr)) or []
+        target = None
+        for ctl in controls:
+            role = _get_ctl_role(ctl)
+            if role == token or role in control_map.get(token, ()):
+                target = stripNamespace(ctl)
+                break
+        if target:
+            targets.append(target)
+            continue
+        for ctl in controls:
+            if fallback_role is None or _get_ctl_role(ctl) == fallback_role:
+                targets.append(stripNamespace(ctl))
+
+    if token == "follow" and not targets:
+        # the control holds its own space switch attribute
+        targets.append(stripNamespace(ui_host.split("|")[-1]))
+    return targets
+
+
+def get_ikfk_components(ui_host, blend_attr):
+    """Get the IK and FK controls of the components sharing a blend attribute.
+
+    Supports the ``<name>_blend`` attributes and the ``_Switch`` attributes,
+    which drive all the components connected to the ui host.
+
+    Args:
+        ui_host (str): Node with the IK/FK blend attribute.
+        blend_attr (str): Blend attribute name. i.e: "arm_blend"
+
+    Returns:
+        tuple: FK control list of all components, merged IK controls dict
+            (ik_control, pole_vector, ik_rot and extra roles) and the list of
+            (ik_controls, fk_controls) per component.
+    """
+    if "_Switch" in blend_attr:
+        criteria = "*_id*_ctl_cnx"
+    else:
+        criteria = blend_attr.replace("_blend", "") + "_id*_ctl_cnx"
+    cnx_attrs = cmds.listAttr(ui_host, userDefined=True, string=criteria) or []
+
+    fk_list = []
+    ik_dict = {}
+    components = []
+    for cnx_attr in cnx_attrs:
+        ik_controls, fk_controls = get_ik_fk_controls_by_role(ui_host, cnx_attr)
+        fk_list.extend(fk_controls)
+        ik_dict.update({k: v for k, v in ik_controls.items() if v is not None})
+        components.append((ik_controls, fk_controls))
+    return fk_list, ik_dict, components
+
+
+def toggle_ctl_xray(node):
+    """Toggle the control X-Ray of the rig owning the given control.
+
+    The rig is found through the control's controller tag, else by walking up
+    the hierarchy.
+
+    Args:
+        node (str): A rig control.
+
+    Returns:
+        bool: The new X-Ray state, None if the rig has no ctl_x_ray attribute.
+    """
+    tags = cmds.listConnections("{}.message".format(node), type="controller") or []
+    owners = [
+        owner
+        for tag in tags
+        for owner in cmds.listConnections("{}.message".format(tag)) or []
+        if cmds.attributeQuery("is_rig", node=owner, exists=True)
+    ]
+    root = owners[0] if owners else _find_rig_root_path(node)
+    if not root or not cmds.attributeQuery("ctl_x_ray", node=root, exists=True):
+        return None
+    plug = "{}.ctl_x_ray".format(root)
+    state = not cmds.getAttr(plug)
+    cmds.setAttr(plug, state)
+    return state
 
 
 def getNamespace(modelName):
@@ -857,7 +1964,7 @@ def getComboKeys_with_namespace(namespace, object_name, combo_attr):
 
     oAttr = node.attr(combo_attr)
     keys = list(oAttr.getEnums().keys())
-    keys.append("++ Space Transfer ++")
+    keys.append("++ Range Transfer Options ++")
     return keys
 
 
@@ -957,27 +2064,51 @@ def ikFkMatch_with_namespace2(
 
     # if is IK then snap FK
     if val == ik_val:
-
         for target, ctl in zip(fk_targets, fk_ctrls):
             transform.matchWorldTransform(target, ctl)
         pm.setAttr(o_attr, fk_val)
 
     # if is FK then snap IK
     elif val == fk_val:
-        transform.matchWorldTransform(ik_targets["ik_control"], ik_ctrl["ik_control"])
-        transform.matchWorldTransform(ik_targets["pole_vector"], ik_ctrl["pole_vector"])
+        transform.matchWorldTransform(
+            ik_targets["ik_control"], ik_ctrl["ik_control"]
+        )
+        transform.matchWorldTransform(
+            ik_targets["pole_vector"], ik_ctrl["pole_vector"]
+        )
+
         try:
-            transform.matchWorldTransform(ik_targets["toes_ik"], ik_ctrl["toes_ik"])
-            transform.matchWorldTransform(ik_targets["toeRollIk"], ik_ctrl["toeRollIk"])
-            transform.matchWorldTransform(ik_targets["heelIk"], ik_ctrl["heelIk"])
             transform.matchWorldTransform(
-                ik_targets["reverse_ankle_ik"], ik_ctrl["reverse_ankle_ik"]
+                ik_targets["toes_ik"], ik_ctrl["toes_ik"]
             )
-            match_fk_to_ik_arbitrary_lengths(fk_controls, ui_node,
-                                             ikfk_attr, ik_ctrl["pole_vector"])
+            transform.matchWorldTransform(
+                ik_targets["toeRollIk"], ik_ctrl["toeRollIk"]
+            )
+            transform.matchWorldTransform(
+                ik_targets["heelIk"], ik_ctrl["heelIk"]
+            )
+            transform.matchWorldTransform(
+                ik_targets["reverse_ankle_ik"],
+                ik_ctrl["reverse_ankle_ik"],
+            )
+            match_fk_to_ik_arbitrary_lengths(
+                fk_controls, ui_node, ikfk_attr,
+                ik_ctrl["pole_vector"],
+            )
         except KeyError:
             pass
+
+        # Set the blend attr to IK BEFORE matching roll, because
+        # the rig needs to evaluate in IK mode first so the roll
+        # control's parent hierarchy is in its final state.
         pm.setAttr(o_attr, ik_val)
+
+        # Match roll control after blend switch
+        if "roll" in ik_ctrl and ik_ctrl["roll"] is not None:
+            if "roll" in ik_targets and ik_targets["roll"] is not None:
+                transform.matchWorldTransform(
+                    ik_targets["roll"], ik_ctrl["roll"]
+                )
 
     # sets keyframes
     if keyframe:
@@ -1129,8 +2260,13 @@ def ikFkMatch_with_namespace(
             else:
                 roll_ctl = None
             if foot_root.hasAttr("roll_cnx"):
-                roll_attr = foot_root.roll_cnx.listConnections()[0]
-                bank_attr = foot_root.bank_cnx.listConnections()[0]
+                # the roll / bank attributes on the UI host
+                roll_attr = foot_root.roll_cnx.listConnections(
+                    source=True, destination=False, plugs=True
+                )[0]
+                bank_attr = foot_root.bank_cnx.listConnections(
+                    source=True, destination=False, plugs=True
+                )[0]
             else:
                 roll_attr = None
                 bank_attr = None
@@ -1146,11 +2282,14 @@ def ikFkMatch_with_namespace(
         _all_controls.extend(foot_fk)
 
     # if already keyframe we always set keyframes
-    if not key:
-        for c in _all_controls:
-            if pm.keyframe(c, query=True, keyframeCount=True):
-                key = True
-                break
+    # Comment out:
+    # The behavior wasn't clear for user. So now is removed and the user must
+    # keyframe or use + key option
+    # if not key:
+    #     for c in _all_controls:
+    #         if pm.keyframe(c, query=True, keyframeCount=True):
+    #             key = True
+    #             break
 
     if key:
         [
@@ -1231,10 +2370,20 @@ def ikFkMatch_with_namespace(
             roll_att = ik_ctrl.attr(roll_att_name)
         roll_att.set(0.0)
 
-        # reset roll ctl if exist
+        # match roll ctl to its reference if it exists,
+        # otherwise reset rotateX (arm components have no roll_mth)
         if ik_controls and "roll" in ik_controls.keys():
-            roll_ctl = _get_node(ik_controls["roll"])
-            roll_ctl.rotateX.set(0)
+            roll_ctl_node = _get_node(ik_controls["roll"])
+            if roll_ctl_node.hasAttr("match_ref"):
+                match_nodes = roll_ctl_node.match_ref.listConnections()
+                if match_nodes:
+                    transform.matchWorldTransform(
+                        match_nodes[0], roll_ctl_node
+                    )
+                else:
+                    roll_ctl_node.rotateX.set(0)
+            else:
+                roll_ctl_node.rotateX.set(0)
 
         # reset IK foot ctls
         if foot_cnx:
@@ -1378,78 +2527,69 @@ def spine_FKToIK(fkControls, ikControls, matchMatrix_dict=None):
 ##################################################
 
 
+def get_mirror_target_name(name):
+    """Get the long name of the mirror control of a control.
+
+    Standard side names (i.e. "arm_L0_fk0_ctl") are swapped by name. Controls
+    with custom side labels use their side_label attributes. Center controls
+    are their own mirror. The control's namespace is kept.
+
+    Args:
+        name (str): Control name.
+
+    Returns:
+        str: Mirror control long name, None if it doesn't exist.
+    """
+    short_name = name.split("|")[-1]
+    namespace = getNamespace(short_name)
+    base_name = stripNamespace(short_name)
+    swapped = swapSideLabel(base_name)
+    if swapped == base_name:
+        side_plug = "{}.side_label".format(name)
+        if not cmds.objExists(side_plug) or cmds.getAttr(side_plug) not in "LR":
+            # center control mirrors onto itself
+            return (cmds.ls(name, long=True) or [None])[0]
+        swapped = swapSideLabelNode(name)
+    target = "{}:{}".format(namespace, swapped) if namespace else swapped
+    return (cmds.ls(target, long=True) or [None])[0]
+
+
 def getMirrorTarget(nameSpace=None, node=None):
     """Find target control to apply mirroring.
 
     Args:
-        nameSpace (str): Namespace
+        nameSpace (str): Namespace. Defaults to the namespace of the node.
         node (PyNode): Node to mirror
 
     Returns:
-        PyNode: Mirror target
+        PyNode: Mirror target, None when the side control has no
+            counterpart.
     """
     if not node:
         return
-    if isinstance(node, str):
-        node = pm.PyNode(node)
-
-    if isSideElement(node.name()):
-        nameParts = stripNamespace(node.name()).split("|")[-1]
-        nameParts = swapSideLabelNode(node.name())
-        if nameSpace:
-            nameTarget = ":".join([nameSpace, nameParts])
-        else:
-            nameTarget = nameParts
-        return getNode(nameTarget)
-    else:
-        # Center controls mirror onto self
-        return node
+    name = str(node)
+    if nameSpace:
+        name = "{}:{}".format(nameSpace, stripNamespace(name.split("|")[-1]))
+    target = get_mirror_target_name(name)
+    return getNode(target) if target else None
 
 
-def mirrorPose(flip=False, nodes=None):
-    """Summary
+def mirrorPose(flip=False, nodes=None, key=None):
+    """Mirror or flip the pose of controls.
+
+    Same as mirror_controls, defaulting to the selected controls, and it
+    shows what it keyed in the viewport.
 
     Args:
         flip (bool, options): Set the function behaviour to flip
         nodes (None,  [PyNode]): Controls to mirro/flip the pose
+        key (bool, optional): Key the values set, see ``mirror_controls``.
     """
     if nodes is None:
         nodes = pm.selected()
-
     if not nodes:
         return
-
-    pm.undoInfo(ock=1)
-    try:
-        nameSpace = False
-        nameSpace = getNamespace(nodes[0])
-
-        mirrorEntries = []
-        for oSel in nodes:
-            target = getMirrorTarget(nameSpace, oSel)
-            mirrorEntries.extend(calculateMirrorData(oSel, target))
-
-            # To flip a pose, do mirroring both ways.
-            if target not in nodes and flip:
-                mirrorEntries.extend(calculateMirrorData(target, oSel))
-
-        for dat in mirrorEntries:
-            applyMirror(nameSpace, dat)
-
-    except Exception as e:
-        pm.displayWarning("Flip/Mirror pose fail")
-        pm.displayWarning(
-            "If you are using Custom naming rules in controls. "
-            "It is possible that the name configuration makes hard to track "
-            "the correct object to mirror for {}".format(oSel.name())
-        )
-        import traceback
-
-        traceback.print_exc()
-        print(e)
-
-    finally:
-        pm.undoInfo(cck=1)
+    show_mirror_message(mirror_controls(nodes, flip=flip, key=key))
 
 
 def applyMirror(nameSpace, mirrorEntry):
@@ -1536,6 +2676,604 @@ def calculateMirrorData(srcNode, targetNode, flip=False):
             }
         )
     return results
+
+
+# Mirror pose -----------------------------------------------------------------
+
+
+def get_control_side(node):
+    """Get the side of a control.
+
+    Uses the side_label attribute of the control when it has one, else the
+    Shifter naming (i.e: "arm_L0_fk0_ctl").
+
+    Args:
+        node (str or PyNode): Control.
+
+    Returns:
+        str: "L" or "R", None for center controls.
+    """
+    node = str(node)
+    if cmds.objExists("{}.side_label".format(node)):
+        side = cmds.getAttr("{}.side_label".format(node))
+        return side if side in ("L", "R") else None
+    name = stripNamespace(node.split("|")[-1])
+    for part in name.split("_"):
+        if EXPR_LEFT_SIDE.match(part):
+            return "L"
+        if EXPR_RIGHT_SIDE.match(part):
+            return "R"
+    if "_L_" in name:
+        return "L"
+    if "_R_" in name:
+        return "R"
+    return None
+
+
+_MIRROR_TRANSFORM_ATTRS = ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz", "ro")
+_MIRROR_INT_TYPES = frozenset(
+    (
+        om2.MFnNumericData.kBoolean,
+        om2.MFnNumericData.kByte,
+        om2.MFnNumericData.kChar,
+        om2.MFnNumericData.kShort,
+        om2.MFnNumericData.kInt,
+        om2.MFnNumericData.kLong,
+        om2.MFnNumericData.kInt64,
+    )
+)
+_MIRROR_FLOAT_TYPES = frozenset((om2.MFnNumericData.kFloat, om2.MFnNumericData.kDouble))
+
+
+def _get_dependency_node(name, cache):
+    """Get a cached MFnDependencyNode of a node.
+
+    Args:
+        name (str): Node name.
+        cache (dict): Name to MFnDependencyNode cache.
+
+    Returns:
+        MFnDependencyNode: The function set.
+    """
+    if name not in cache:
+        cache[name] = utils.get_dependency_node(name)
+    return cache[name]
+
+
+def _plug_value(plug):
+    """Get the value of a plug to mirror, in Maya UI units.
+
+    The value is the one cmds.getAttr returns.
+
+    Args:
+        plug (MPlug): The plug.
+
+    Returns:
+        float or int: The value, None for plugs that can't be mirrored (not
+            a single numeric, enum, distance, angle or time value).
+    """
+    if plug.isCompound or plug.isArray:
+        return None
+    attr = plug.attribute()
+    if attr.hasFn(om2.MFn.kUnitAttribute):
+        unit_type = om2.MFnUnitAttribute(attr).unitType()
+        if unit_type == om2.MFnUnitAttribute.kAngle:
+            return plug.asMAngle().asUnits(om2.MAngle.uiUnit())
+        if unit_type == om2.MFnUnitAttribute.kDistance:
+            return plug.asMDistance().asUnits(om2.MDistance.uiUnit())
+        if unit_type == om2.MFnUnitAttribute.kTime:
+            return plug.asMTime().asUnits(om2.MTime.uiUnit())
+        return plug.asDouble()
+    if attr.hasFn(om2.MFn.kEnumAttribute):
+        return plug.asInt()
+    if attr.hasFn(om2.MFn.kNumericAttribute):
+        numeric_type = om2.MFnNumericAttribute(attr).numericType()
+        if numeric_type in _MIRROR_INT_TYPES:
+            return plug.asInt()
+        if numeric_type in _MIRROR_FLOAT_TYPES:
+            return plug.asDouble()
+    return None
+
+
+def _get_mirror_channels(node, fn_cache):
+    """Get the channels of a control to mirror, with their inversion.
+
+    Same channels as listAttrForMirror and calculateMirrorData: the
+    transform channels and the user attributes, without the inv*
+    attributes, the NO_MIRROR_ATTRIBUTES and the non numeric attributes.
+
+    Args:
+        node (str): Control long name.
+        fn_cache (dict): Name to MFnDependencyNode cache.
+
+    Returns:
+        list: (attribute short name, MPlug, 1 or -1) tuples.
+    """
+    fn = _get_dependency_node(node, fn_cache)
+    user_attrs = cmds.listAttr(node, userDefined=True, shortNames=True) or []
+    user_set = set(user_attrs)
+    channels = []
+    for attr in _MIRROR_TRANSFORM_ATTRS + tuple(user_attrs):
+        if attr.startswith("inv"):
+            continue
+        if any(skip in attr for skip in NO_MIRROR_ATTRIBUTES):
+            continue
+        try:
+            plug = fn.findPlug(attr, False)
+        except RuntimeError:
+            continue
+        if _plug_value(plug) is None:
+            continue
+        inv = 1
+        inv_attr = getInvertCheckButtonAttrName(attr)
+        if inv_attr in user_set and fn.findPlug(inv_attr, False).asBool():
+            inv = -1
+        channels.append((attr, plug, inv))
+    return channels
+
+
+def _mirror_values(source, target, fn_cache, channels, swapped_attrs):
+    """Yield the values mirrored from a control onto its mirror target.
+
+    Target channels that are missing, locked or not numeric are skipped.
+
+    Args:
+        source (str): Control long name to read.
+        target (str): Mirror control long name to write.
+        fn_cache (dict): Name to MFnDependencyNode cache.
+        channels (dict): Control to mirror channels cache.
+        swapped_attrs (dict): Attribute to side-swapped attribute cache.
+
+    Yields:
+        tuple: ``(target attribute, target MPlug, current, mirrored)``.
+    """
+    if source not in channels:
+        channels[source] = _get_mirror_channels(source, fn_cache)
+    target_fn = _get_dependency_node(target, fn_cache)
+    for attr, plug, inv in channels[source]:
+        if attr not in swapped_attrs:
+            swapped_attrs[attr] = swapSideLabel(attr)
+        target_attr = swapped_attrs[attr]
+        try:
+            target_plug = target_fn.findPlug(target_attr, False)
+        except RuntimeError:
+            continue
+        if target_plug.isLocked:
+            continue
+        current = _plug_value(target_plug)
+        if current is None:
+            continue
+        yield target_attr, target_plug, current, _plug_value(plug) * inv
+
+
+def _mirror_plan(nodes, flip=False):
+    """Compute the mirror values of controls before any value is set.
+
+    Each control finds its mirror target in its own namespace. A center
+    control is its own target, so mirroring inverts it. Only the values that
+    change are kept. Target channels that are missing, locked or driven
+    (constraints, expressions, driven keys) are skipped; keyed channels get
+    the value like setting it by hand, and channels on animation layers are
+    keyed with it, like ``set_or_key``. See ``plug_state``. A control that
+    fails is logged and skipped.
+
+    Args:
+        nodes (list): Controls, str or PyNode.
+        flip (bool, optional): Also mirror each target back onto its
+            control when the target is not in the list.
+
+    Returns:
+        tuple: The (target long name, attribute, value) entries to set, the
+            entries on animation layers (set by keying them), and the long
+            names of the controls and targets whose mirror channels are
+            keyed or layered.
+    """
+    if not nodes:
+        return [], [], set()
+    names = cmds.ls([str(n) for n in nodes], long=True, type="transform")
+    in_list = set(names)
+    fn_cache = {}
+    channels = {}
+    entries = []
+    no_target = []
+    layered = []
+    animated = set()
+    swapped_attrs = {}
+    animated_states = (PLUG_KEYED, PLUG_LAYERED)
+
+    def add_entries(source, target):
+        for target_attr, target_plug, current, value in _mirror_values(
+            source, target, fn_cache, channels, swapped_attrs
+        ):
+            state = plug_state(target_plug)
+            if state == PLUG_DRIVEN:
+                continue
+            if state in animated_states:
+                animated.add(target)
+            if abs(current - value) > 1e-9:
+                entry = (target, target_attr, value)
+                (layered if state == PLUG_LAYERED else entries).append(entry)
+        if source not in animated and any(
+            plug_state(plug) in animated_states
+            for _, plug, _ in channels.get(source, ())
+        ):
+            animated.add(source)
+
+    for name in names:
+        try:
+            target = get_mirror_target_name(name)
+            if target is None:
+                no_target.append(name.split("|")[-1])
+                continue
+            add_entries(name, target)
+            if flip and target not in in_list:
+                add_entries(target, name)
+        except Exception as e:
+            mgear.log(
+                "Mirror: skipped {}: {}".format(name.split("|")[-1], e),
+                mgear.sev_warning,
+            )
+    if no_target:
+        mgear.log(
+            "Mirror: skipped {} controls without a mirror control: {}".format(
+                len(no_target), ", ".join(no_target)
+            ),
+            mgear.sev_warning,
+        )
+    return entries, layered, animated
+
+
+def _mirror_entries(nodes, flip=False):
+    """Compute the mirror values of controls, see ``_mirror_plan``.
+
+    Args:
+        nodes (list): Controls, str or PyNode.
+        flip (bool, optional): Also mirror each target back onto its
+            control when the target is not in the list.
+
+    Returns:
+        list: (target long name, attribute, value) tuples, the layered
+            channels included.
+    """
+    entries, layered, _ = _mirror_plan(nodes, flip)
+    return entries + layered
+
+
+def _apply_mirror_entries(entries, key=False, layered=()):
+    """Apply mirror entries in one undo step.
+
+    An entry that fails is logged and skipped, the others are still applied.
+
+    Args:
+        entries (list): (target, attribute, value) tuples to set.
+        key (bool, optional): Also key every value set, at the current
+            frame.
+        layered (list, optional): Entries on animation layers: keyed with
+            their value when ``key`` is on, else skipped.
+
+    Returns:
+        list: The long names of the controls keyed, one per channel keyed.
+    """
+    failed = []
+    written = []
+    keyed = []
+    with utils.undo_chunk("mgearMirrorPose"):
+        for target, attr, value in entries:
+            plug = "{}.{}".format(target, attr)
+            try:
+                cmds.setAttr(plug, value)
+                written.append((target, plug))
+            except Exception as e:
+                failed.append("{} ({})".format(plug.split("|")[-1], e))
+        if key and written:
+            try:
+                cmds.setKeyframe([plug for _, plug in written])
+                keyed.extend(target for target, _ in written)
+            except Exception:
+                # one by one, to tell which channel can't be keyed
+                for target, plug in written:
+                    try:
+                        cmds.setKeyframe(plug)
+                        keyed.append(target)
+                    except Exception as e:
+                        failed.append("{} (key: {})".format(plug.split("|")[-1], e))
+        layer_keyed = []
+        for target, attr, value in layered if key else ():
+            plug = "{}.{}".format(target, attr)
+            try:
+                cmds.setKeyframe(plug, value=value)
+                keyed.append(target)
+                layer_keyed.append(plug)
+            except Exception as e:
+                failed.append("{} (layer key: {})".format(plug.split("|")[-1], e))
+        refresh_keyed(layer_keyed)
+    if failed:
+        mgear.log(
+            "Mirror: could not set {} attributes: {}".format(
+                len(failed), ", ".join(failed[:20])
+            ),
+            mgear.sev_warning,
+        )
+    return keyed
+
+
+def _mirror_and_apply(nodes, flip=False, key=None):
+    """Mirror controls, keying the values set when asked or when the pose is
+    animated.
+
+    Args:
+        nodes (list): Controls, str or PyNode.
+        flip (bool, optional): Flip instead of mirror.
+        key (bool, optional): Key the values set; None keys them when any
+            of the controls or their counterparts is keyed or layered.
+
+    Returns:
+        dict: See ``mirror_controls``.
+    """
+    entries, layered, animated = _mirror_plan(nodes, flip=flip)
+    if key is None:
+        key = bool(animated)
+    keyed = _apply_mirror_entries(entries, key=key, layered=layered)
+    controls = set(keyed)
+    result = {
+        "keyed": len(keyed),
+        "controls": len(controls),
+        "new": len(controls - animated),
+        "layered_skipped": 0 if key else len(layered),
+    }
+    if result["layered_skipped"]:
+        mgear.log(
+            "Mirror: skipped {} channel(s) on animation layers: they change "
+            "only by keying them".format(result["layered_skipped"]),
+            mgear.sev_warning,
+        )
+    return result
+
+
+def mirror_message(result):
+    """Get the viewport message of a mirror or flip that keyed values.
+
+    Args:
+        result (dict): What ``mirror_controls`` returned.
+
+    Returns:
+        str: The message with ``<hl>`` highlights, or empty when nothing
+            was keyed.
+    """
+    if not result or not result.get("keyed"):
+        return ""
+    newly = result.get("new")
+    return "Mirror keyed <hl>{}</hl> channel(s) of <hl>{}</hl> control(s){}".format(
+        result["keyed"],
+        result["controls"],
+        ", <hl>{}</hl> of them had no keys yet".format(newly) if newly else "",
+    )
+
+
+def show_mirror_message(result):
+    """Show what a mirror or flip keyed in the viewport; nothing when it
+    keyed nothing.
+
+    Args:
+        result (dict): What ``mirror_controls`` returned.
+
+    Returns:
+        dict: The result, so a call can wrap a mirror.
+    """
+    message = mirror_message(result)
+    if message:
+        utils.viewport_message(message)
+    return result
+
+
+def mirror_controls(nodes, flip=False, key=None):
+    """Mirror or flip the pose of controls, in one undo step.
+
+    All the values are read before any value is set, so a left/right pair
+    in the list is computed from the original pose. Mirroring both sides of
+    a pair swaps them, the same as a flip. Center controls are inverted.
+    Controls of several rigs (namespaces) can be mixed.
+
+    Args:
+        nodes (list): Controls, str or PyNode.
+        flip (bool, optional): Flip instead of mirror. The controls whose
+            counterpart is not in the list are swapped with it.
+        key (bool, optional): Key the values set at the current frame.
+            None (the default) keys them when any of the controls or their
+            counterparts is keyed or on an animation layer on the mirrored
+            channels; False never keys.
+
+    Returns:
+        dict: ``keyed`` (channels keyed), ``controls`` (controls keyed),
+            ``new`` (keyed controls that had no keys yet) and
+            ``layered_skipped`` (channels on animation layers left
+            unchanged because keying was off). Show it with
+            ``show_mirror_message``.
+    """
+    return _mirror_and_apply(nodes, flip=flip, key=key)
+
+
+def mirror_side(nodes, source_side, key=None):
+    """Mirror the pose of one side of the controls to the other side.
+
+    The controls of the source side are copied to their counterparts and
+    the center controls are inverted. The controls of the other side only
+    receive values.
+
+    Args:
+        nodes (list): Controls, str or PyNode.
+        source_side (str): "L" or "R".
+        key (bool, optional): Key the values set, see ``mirror_controls``.
+
+    Returns:
+        dict: See ``mirror_controls``.
+    """
+    sources = [n for n in nodes if get_control_side(n) in (source_side, None)]
+    return _mirror_and_apply(sources, key=key)
+
+
+def get_set_members(sets):
+    """Get the members of object sets, including the members of sub-sets.
+
+    Args:
+        sets (list): Object sets.
+
+    Returns:
+        list: Member names without the sets, without duplicates.
+    """
+    members = []
+    seen = set()
+    pending = list(sets)
+    while pending:
+        current = pending.pop(0)
+        if current in seen:
+            continue
+        seen.add(current)
+        for member in cmds.sets(current, query=True) or []:
+            if cmds.objectType(member, isAType="objectSet"):
+                pending.append(member)
+            elif member not in seen:
+                seen.add(member)
+                members.append(member)
+    return members
+
+
+def get_rig_controls(node):
+    """Get the controls of the rig of a node.
+
+    Uses the rig controllers set, else the object sets connected to the
+    node. Controls in sub-sets (i.e. Shifter control sub-groups) are
+    included.
+
+    Args:
+        node (str or PyNode): Any node of the rig.
+
+    Returns:
+        list: Control names.
+    """
+    node = str(node)
+    root = _find_rig_root_path(node)
+    if root:
+        ctl_set = root.split("|")[-1] + CTRL_GRP_SUFFIX
+        if cmds.objExists(ctl_set):
+            return get_set_members([ctl_set])
+    return get_set_members(cmds.ls(cmds.listConnections(node) or [], type="objectSet"))
+
+
+def _get_rig_sub_sets(root):
+    """Get the sets directly inside the controllers set of a rig.
+
+    Args:
+        root (str): Rig top node.
+
+    Returns:
+        dict: Short label (i.e. "face") to object set name.
+    """
+    root_name = stripNamespace(root.split("|")[-1])
+    ctl_set = root.split("|")[-1] + CTRL_GRP_SUFFIX
+    if not cmds.objExists(ctl_set):
+        return {}
+    sub_sets = {}
+    for member in cmds.sets(ctl_set, query=True) or []:
+        if not cmds.objectType(member, isAType="objectSet"):
+            continue
+        label = stripNamespace(member)
+        if label.startswith(root_name + "_"):
+            label = label[len(root_name) + 1 :]
+        if label.endswith("_grp"):
+            label = label[: -len("_grp")]
+        sub_sets[label] = member
+    return sub_sets
+
+
+def get_rig_control_sets(nodes):
+    """Get the control sets of the rigs of the nodes.
+
+    These are the sets directly inside each rig controllers set (Shifter
+    control sub-groups), named without the rig prefix and the "_grp"
+    suffix. Sets with the same name in several rigs are listed once.
+
+    Args:
+        nodes (list): Any nodes of the rigs.
+
+    Returns:
+        list: Control set labels. i.e: ["face", "body"]
+    """
+    # one node per namespace is enough to find the rigs, and much faster
+    # with large selections
+    samples = {}
+    for node in nodes:
+        samples.setdefault(getNamespace(str(node).split("|")[-1]), node)
+    labels = []
+    for root in get_rig_roots(samples.values()):
+        for label in _get_rig_sub_sets(root):
+            if label not in labels:
+                labels.append(label)
+    return labels
+
+
+def get_rig_roots(nodes):
+    """Get the unique rig top nodes of the nodes.
+
+    Args:
+        nodes (list): Any nodes, str or PyNode.
+
+    Returns:
+        list: Full paths of the rig top nodes, in the order found.
+    """
+    roots = [_find_rig_root_path(str(node)) for node in nodes]
+    return list(dict.fromkeys(r for r in roots if r))
+
+
+def _get_full_pose_controls(nodes, control_set=None):
+    """Get the controls of every rig with one of the nodes.
+
+    Args:
+        nodes (list): Any nodes of the rigs.
+        control_set (str, optional): Only the controls of this control set
+            label of each rig. See get_rig_control_sets.
+
+    Returns:
+        list: Control names.
+    """
+    controls = []
+    for root in get_rig_roots(nodes):
+        if control_set is None:
+            controls.extend(get_rig_controls(root))
+            continue
+        sub_set = _get_rig_sub_sets(root).get(control_set)
+        if sub_set:
+            controls.extend(get_set_members([sub_set]))
+    return controls
+
+
+def mirror_full_pose(nodes, source_side="L", control_set=None):
+    """Mirror the full pose of the rigs from one side to the other.
+
+    Args:
+        nodes (list): Any nodes of the rigs to mirror.
+        source_side (str, optional): "L" or "R", the side to copy.
+        control_set (str, optional): Only mirror the controls of this
+            control set (i.e. "face"). See get_rig_control_sets.
+
+    Returns:
+        dict: See ``mirror_controls``.
+    """
+    return mirror_side(_get_full_pose_controls(nodes, control_set), source_side)
+
+
+def flip_full_pose(nodes, control_set=None):
+    """Flip the full pose of the rigs.
+
+    Args:
+        nodes (list): Any nodes of the rigs to flip.
+        control_set (str, optional): Only flip the controls of this control
+            set (i.e. "face"). See get_rig_control_sets.
+
+    Returns:
+        dict: See ``mirror_controls``.
+    """
+    return mirror_controls(_get_full_pose_controls(nodes, control_set), flip=True)
 
 
 def mirrorPoseOld(flip=False, nodes=False):
@@ -1631,6 +3369,50 @@ def resetSelTrans():
             transform.resetTransform(obj)
 
 
+@contextmanager
+def default_pose(nodes):
+    """Context manager - Put nodes at their default values for the block.
+
+    The keyable, unlocked channels of the nodes are set to their default
+    value, and the changed ones are set back on exit, even if the block
+    raises. Channels that can't be set (i.e. connected) are left alone.
+    Nothing is recorded in the undo queue.
+
+    Args:
+        nodes (list): Transforms, i.e. all the controls of a rig.
+
+    Example:
+        >>> with default_pose(get_rig_controls("rig")):
+        ...     matrix = cmds.getAttr("arm_L0_fk0_ctl.worldMatrix")
+    """
+    names = cmds.ls([str(n) for n in nodes], long=True, type="transform") or []
+    changed = []
+    with utils.undo_disabled():
+        try:
+            for node in dict.fromkeys(names):
+                attrs = cmds.listAttr(node, keyable=True, unlocked=True, scalar=True)
+                for attr in attrs or []:
+                    plug = "{}.{}".format(node, attr)
+                    try:
+                        value = cmds.getAttr(plug)
+                        default = cmds.attributeQuery(
+                            attr, node=node, listDefault=True
+                        )
+                        if not default or value == default[0]:
+                            continue
+                        cmds.setAttr(plug, default[0])
+                    except (RuntimeError, ValueError):
+                        continue
+                    changed.append((plug, value))
+            yield
+        finally:
+            for plug, value in reversed(changed):
+                try:
+                    cmds.setAttr(plug, value)
+                except RuntimeError:
+                    continue
+
+
 def reset_all_keyable_attributes(dagnodes, *args):  # @unusedVariable
     """Resets to default values all keyable attributes on the given node
 
@@ -1663,6 +3445,7 @@ class AbstractAnimationTransfer(QtWidgets.QDialog):
         self.model = None  # type = pm.nodetypes.Transform
         self.uihost = None  # type = str
         self.switchedAttrShortName = None  # type = str
+        self.combo_idx = 0
 
     def createUI(self, parent=None):
         # type = (QtWidgets.QObject) -> None
@@ -1706,6 +3489,8 @@ class AbstractAnimationTransfer(QtWidgets.QDialog):
             # this add suport QlistWidget
             if isinstance(self.comboObj, QtWidgets.QListWidget):
                 idx = self.comboObj.currentRow()
+            elif isinstance(self.comboObj, (list, tuple)):
+                idx = self.combo_idx
             else:
                 idx = self.comboObj.currentIndex()
             self.comboBoxSpaces.setCurrentIndex(idx)
@@ -1764,6 +3549,11 @@ class AbstractAnimationTransfer(QtWidgets.QDialog):
         # type = (widegts.toggleCombo or QtWidgets.QListWidget) -> None
 
         del self.comboItems[:]
+        if isinstance(combo, (list, tuple)):
+            for itm in combo:
+                self.comboItems.append(str(itm))
+            return
+
         for i in range(combo.count() - 1):
             # this add suport QlistWidget
             if isinstance(combo, QtWidgets.QListWidget):
@@ -2059,6 +3849,12 @@ class ParentSpaceTransfer(AbstractAnimationTransfer):
         ui.setSwitchedAttrShortName(switchedAttrShortName)
         ui.setCtrls(ctrl_name)
         ui.setComboBoxItemsFormComboObj(ui.comboObj)
+
+        if isinstance(combo, (list, tuple)):
+            idx = getComboIndex_with_namespace(
+                                    getNamespace(model), uihost, switchedAttrShortName
+                                    )
+            ui.combo_idx = idx
 
         # Delete the UI if errors occur to avoid causing winEvent
         # and event errors (in Maya 2014)
@@ -2364,6 +4160,37 @@ class IkFkTransfer(AbstractAnimationTransfer):
 # Baker Springs
 
 
+def _spring_nodes(model):
+    """Return the spring nodes of a rig, warning when it has none."""
+    springNodes = getControlers(model, gSuffix=PLOT_GRP_SUFFIX)
+    if not springNodes:
+        pm.displayWarning("No spring nodes found in {}".format(model))
+    return springNodes
+
+
+def _clear_spring_pairblends(springNodes):
+    """Delete the baked rotation curves of spring nodes."""
+    # spring nodes never baked have no pairBlend
+    pairblends = []
+    for sn in springNodes:
+        pairblends.extend(sn.listConnections(type="pairBlend")[:1])
+
+    for pb in pairblends:
+        animCrvs = pb.listConnections(type="animCurveTA")
+        for fcrv in animCrvs:
+            for conn in fcrv.listConnections(
+                connections=True, destination=True, plugs=True
+            ):
+                pm.disconnectAttr(conn)
+        # reset the value to 0
+        for attr in ("inRotateX1", "inRotateY1", "inRotateZ1"):
+            pb.attr(attr).set(0)
+
+        # delete fcurves
+        if animCrvs:
+            pm.delete(animCrvs)
+
+
 @utils.one_undo
 def clearSprings(model=None):
     """Delete baked animation from spring
@@ -2376,31 +4203,17 @@ def clearSprings(model=None):
     if not model:
         model = getRootNode()
 
-    springNodes = getControlers(model, gSuffix=PLOT_GRP_SUFFIX)
-    pairblends = [pm.PyNode(sn).listConnections(type="pairBlend")[0] for sn in springNodes]
-
-    for pb in pairblends:
-        animCrvs = pb.listConnections(type="animCurveTA")
-        for fcrv in animCrvs:
-            for conn in fcrv.listConnections(
-                connections=True, destination=True, plugs=True
-            ):
-                # pm.disconnectAttr(conn[0], conn[1])
-                pm.disconnectAttr(conn)
-        # reset the value to 0
-        attrs = ["inRotateX1", "inRotateY1", "inRotateZ1"]
-        for attr in attrs:
-            pb.attr(attr).set(0)
-
-        # delete fcurves
-        if animCrvs:
-            pm.delete(animCrvs)
+    springNodes = _spring_nodes(model)
+    if springNodes:
+        _clear_spring_pairblends(springNodes)
 
 
 @utils.one_undo
 @utils.viewport_off
 def bakeSprings(model=None):
     """Bake the automatic spring animation to animation curves
+
+    The current time is restored afterwards.
 
     Args:
         model (dagNode): The rig top node
@@ -2410,22 +4223,20 @@ def bakeSprings(model=None):
     if not model:
         model = getRootNode()
 
-    print("Using root: {}".format(model))
+    springNodes = _spring_nodes(model)
+    if not springNodes:
+        return
+    mgear.log("Baking springs of {}".format(model))
 
     # first clear animation
-    clearSprings(model)
+    _clear_spring_pairblends(springNodes)
 
     # bake again
-    springNodes = getControlers(model, gSuffix=PLOT_GRP_SUFFIX)
-    if springNodes:
-
-        start = pm.playbackOptions(q=True, min=True)
-        end = pm.playbackOptions(q=True, max=True)
-        ct = start
-        for i in range(int(end - start) + 1):
-            pm.currentTime(int(ct))
+    start, end = get_playback_range()
+    with utils.current_time_kept():
+        for frame in range(int(start), int(end) + 1):
+            pm.currentTime(frame)
             pm.setKeyframe(springNodes, insertBlend=True, attribute="rotate")
-            ct += 1
 
 
 class SpineIkFkTransfer(AbstractAnimationTransfer):
@@ -2597,80 +4408,86 @@ class SpineIkFkTransfer(AbstractAnimationTransfer):
 
 # Functions to support arbitraty limb length for FK to IK
 
-def match_fk_to_ik_scale_slide(arm_ctl, forearm_ctl, hand_ctl,
-                               ui_host, scale_attr='scale',
-                               slide_attr='slide'):
+def match_fk_to_ik_scale_slide(fk_controls, ui_host,
+                               scale_attr="scale",
+                               slide_attr="slide"):
     """Match FK limb to IK using scale and slide on a uiHost node.
 
+    Supports chains with 2 or more segments (3+ FK controls).
+
     Args:
-        arm_ctl (str): Arm or upper leg FK control.
-        forearm_ctl (str): Forearm or lower leg FK control.
-        hand_ctl (str): Hand or foot FK control.
+        fk_controls (list): FK control names in chain order.
         ui_host (str): Node where scale/slide attrs live.
         scale_attr (str): Name of scale attribute.
         slide_attr (str): Name of slide attribute.
 
     Raises:
-        RuntimeError: On missing nodes or zero‐length setup.
+        RuntimeError: On missing nodes or zero-length setup.
     """
-    # verify controls & parents
+    s_path = "{}.{}".format(ui_host, scale_attr)
+    sl_path = "{}.{}".format(ui_host, slide_attr)
+    s_path_info = attribute.get_attr_info(ui_host, scale_attr)
+    sl_path_info = attribute.get_attr_info(ui_host, slide_attr)
+    s_default_val = s_path_info["default"]
+    sl_min_val = sl_path_info["min"]
+    sl_max_val = sl_path_info["max"]
+
     def parent_of(obj):
-        p = cmds.listRelatives(obj, parent=True, f=True)
+        p = cmds.listRelatives(obj, parent=True, fullPath=True)
         if not p:
             raise RuntimeError("No parent for {}".format(obj))
         return p[0]
 
-    for ctl in (arm_ctl, forearm_ctl, hand_ctl):
+    for ctl in fk_controls:
         if not cmds.objExists(ctl):
             raise RuntimeError("Control not found: {}".format(ctl))
 
-    # arm_p = parent_of(arm_ctl)
-    # arm_p_p = parent_of(arm_p)
-    fore_p = parent_of(forearm_ctl)
-    fore_p_p = parent_of(fore_p)
-    hand_p = parent_of(hand_ctl)
-    hand_p_p = parent_of(hand_p)
-
-    # rest lengths
-    rest_upper = vector.getDistance2(fore_p_p, fore_p)
-    rest_lower = vector.getDistance2(hand_p_p, hand_p)
-    # rest_lower = 2.0
-    rest_total = rest_upper + rest_lower
-    # print("Rest lengths: upper={:.3f}, lower={:.3f}, total={:.3f}"
-    #       .format(rest_upper, rest_lower, rest_total))
+    # Rest lengths from parent hierarchy for each segment
+    rest_segments = []
+    for ctl in fk_controls[1:]:
+        ctl_p = parent_of(ctl)
+        ctl_pp = parent_of(ctl_p)
+        rest_segments.append(vector.getDistance2(ctl_pp, ctl_p))
+    rest_total = sum(rest_segments)
 
     if rest_total == 0:
         raise RuntimeError("Rest pose total length is zero.")
 
-    # current lengths
-    cur_upper = vector.getDistance2(arm_ctl, forearm_ctl)
-    cur_lower = vector.getDistance2(forearm_ctl, hand_ctl)
-    cur_total = cur_upper + cur_lower
-    # print("Cur lengths:  upper={:.3f}, lower={:.3f}, total={:.3f}"
-    #       .format(cur_upper, cur_lower, cur_total))
+    # Current lengths between consecutive FK controls
+    cur_segments = []
+    for i in range(len(fk_controls) - 1):
+        cur_segments.append(
+            vector.getDistance2(fk_controls[i], fk_controls[i + 1])
+        )
+    cur_total = sum(cur_segments)
 
-    # scale
+    # Scale
     scale_val = cur_total / rest_total
-    # print("Scale value: {:.3f}".format(scale_val))
 
-    # slide: piecewise around rest ratio
+    # Slide: ratio of upper portion vs total
+    mid_idx = len(fk_controls) // 2
+    rest_upper = sum(rest_segments[:mid_idx])
+    cur_upper = sum(cur_segments[:mid_idx])
     rest_ratio = rest_upper / rest_total
-    cur_ratio = cur_upper / cur_total
-    # print("Ratios: rest_ratio={:.3f}, cur_ratio={:.3f}"
-    #       .format(rest_ratio, cur_ratio))
+    cur_ratio = cur_upper / cur_total if cur_total > 0 else rest_ratio
 
     if cur_ratio <= rest_ratio:
         slide_val = (cur_ratio / rest_ratio) * 0.5
     else:
-        slide_val = 0.5 + ((cur_ratio - rest_ratio) / (1 - rest_ratio)) \
-            * 0.5
+        slide_val = (
+            0.5
+            + ((cur_ratio - rest_ratio) / (1 - rest_ratio)) * 0.5
+        )
 
     slide_val = max(0.0, min(1.0, slide_val))
-    # print("Slide value: {:.3f}".format(slide_val))
 
-    # set attrs
-    s_path = "{}.{}".format(ui_host, scale_attr)
-    sl_path = "{}.{}".format(ui_host, slide_attr)
+    # Map normalized values to attribute ranges
+    if s_default_val is not None:
+        scale_val = scale_val * s_default_val
+
+    if sl_min_val is not None and sl_max_val is not None:
+        slide_val = (sl_max_val - sl_min_val) * slide_val + sl_min_val
+
     for p in (s_path, sl_path):
         if not cmds.objExists(p):
             raise RuntimeError("Missing attribute: {}".format(p))
@@ -2679,33 +4496,35 @@ def match_fk_to_ik_scale_slide(arm_ctl, forearm_ctl, hand_ctl,
     cmds.setAttr(sl_path, slide_val)
 
 
-def place_upv_from_fk(arm_ctl, forearm_ctl, hand_ctl,
-                      upv_ctl, distance_multiplier=2.0):
+def place_upv_from_fk(fk_controls, upv_ctl, distance_multiplier=2.0):
     """Place up vector control based on the FK plane.
 
-    Calculates the pole vector (up vector) position defined by the FK
-    controls and places the upv_ctl at that position.
+    Uses the first, middle, and last FK controls to define the limb
+    plane and places the pole vector perpendicular to it.
+    Supports chains with 3 or more FK controls.
 
     Args:
-        arm_ctl (str): Arm or upper leg FK control.
-        forearm_ctl (str): Forearm or lower leg FK control.
-        hand_ctl (str): Hand or foot FK control.
+        fk_controls (list): FK control names in chain order.
         upv_ctl (str): Up vector control to be moved.
         distance_multiplier (float): Distance scale factor.
 
     Raises:
         RuntimeError: If any control does not exist.
     """
-    for ctl in [arm_ctl, forearm_ctl, hand_ctl, upv_ctl]:
+    for ctl in list(fk_controls) + [upv_ctl]:
         if not cmds.objExists(ctl):
             raise RuntimeError("Control not found: {}".format(ctl))
 
-    v1 = vector.get_mvector(arm_ctl)
-    v2 = vector.get_mvector(forearm_ctl)
-    v3 = vector.get_mvector(hand_ctl)
+    first = fk_controls[0]
+    mid = fk_controls[len(fk_controls) // 2]
+    last = fk_controls[-1]
 
-    a = v2 - v1  # vector from arm to elbow
-    b = v3 - v1  # vector from arm to wrist
+    v1 = vector.get_mvector(first)
+    v2 = vector.get_mvector(mid)
+    v3 = vector.get_mvector(last)
+
+    a = v2 - v1
+    b = v3 - v1
 
     b_normalized = b.normal()
     proj = a * b_normalized
@@ -2724,8 +4543,10 @@ def match_fk_to_ik_arbitrary_lengths(fk_controls, ui_host,
                                      blend_attr, upv_ctl):
     """Match FK to IK for arbitrary limb lengths.
 
+    Supports chains with 3 or more FK controls (2jnt, 3jnt, etc.).
+
     Args:
-        fk_controls (list[str or PyNode]): [arm_ctl, forearm_ctl, hand_ctl].
+        fk_controls (list): FK controls as strings or PyNodes.
         ui_host (str or PyNode): Node with blend attr.
         blend_attr (str): Name of blend or switch attr.
         upv_ctl (str or PyNode): Up-vector control.
@@ -2733,14 +4554,15 @@ def match_fk_to_ik_arbitrary_lengths(fk_controls, ui_host,
     Returns:
         bool: True if match ran, False if attrs missing.
     """
-    arm_str, fore_str, hand_str = [], [], []
     names = []
     for c in fk_controls:
         if not isinstance(c, str):
             names.append(c.name())
         else:
             names.append(c)
-    arm_str, fore_str, hand_str = names
+
+    if len(names) < 3:
+        return False
 
     if not isinstance(ui_host, str):
         ui_node = ui_host
@@ -2754,45 +4576,46 @@ def match_fk_to_ik_arbitrary_lengths(fk_controls, ui_host,
     else:
         upv_str = upv_ctl
 
-    # Derive scale/slide attr names
-    if blend_attr.endswith('_blend'):
+    if blend_attr.endswith("_blend"):
         base = blend_attr[:-6]
-    elif blend_attr.endswith('_Switch'):
+    elif blend_attr.endswith("_Switch"):
         base = blend_attr[:-7]
     else:
         base = blend_attr
-    scale_attr = base + '_ikscale'
-    slide_attr = base + '_slide'
+    scale_attr = base + "_ikscale"
+    slide_attr = base + "_slide"
 
-    # Check required attrs on PyNode
     if not ui_node.hasAttr(scale_attr) or not ui_node.hasAttr(
-            slide_attr):
+        slide_attr
+    ):
         return False
 
-    keyframe = pm.keyframe(f"{ui_str}.{blend_attr}",
-                           query=True,
-                           keyframeCount=True)
-
-    # if keyframe:
-    #     cmds.setKeyframe(f"{ui_str}.{scale_attr}", time=(cmds.currentTime(query=True) - 1.0))
-    #     cmds.setKeyframe(f"{ui_str}.{slide_attr}", time=(cmds.currentTime(query=True) - 1.0))
-
-    # Run FK to IK match
-    match_fk_to_ik_scale_slide(
-        arm_ctl=arm_str, forearm_ctl=fore_str,
-        hand_ctl=hand_str, ui_host=ui_str,
-        scale_attr=scale_attr, slide_attr=slide_attr
+    keyframe = pm.keyframe(
+        "{}.{}".format(ui_str, blend_attr),
+        query=True,
+        keyframeCount=True,
     )
 
-    # Place up-vector
+    match_fk_to_ik_scale_slide(
+        fk_controls=names,
+        ui_host=ui_str,
+        scale_attr=scale_attr,
+        slide_attr=slide_attr,
+    )
+
     place_upv_from_fk(
-        arm_ctl=arm_str, forearm_ctl=fore_str,
-        hand_ctl=hand_str, upv_ctl=upv_str,
-        distance_multiplier=1.0
+        fk_controls=names,
+        upv_ctl=upv_str,
+        distance_multiplier=1.0,
     )
 
     if keyframe:
-        cmds.setKeyframe(f"{ui_str}.{scale_attr}", time=(cmds.currentTime(query=True)))
-        cmds.setKeyframe(f"{ui_str}.{slide_attr}", time=(cmds.currentTime(query=True)))
+        cur_time = cmds.currentTime(query=True)
+        cmds.setKeyframe(
+            "{}.{}".format(ui_str, scale_attr), time=cur_time
+        )
+        cmds.setKeyframe(
+            "{}.{}".format(ui_str, slide_attr), time=cur_time
+        )
 
     return True

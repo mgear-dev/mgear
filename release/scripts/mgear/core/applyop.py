@@ -17,7 +17,7 @@ from maya import cmds
 from mgear.pymaya import datatypes
 
 import maya.api.OpenMaya as om
-from .six import string_types
+string_types = str
 
 from mgear.core import attribute
 from mgear.core import surface
@@ -946,7 +946,7 @@ def create_proximity_constraint(shape,
                      out_trans + ".offsetParentMatrix",
                      f=True)
 
-    return out_trans, pin
+    return pm.PyNode(out_trans), pm.PyNode(pin)
 
 
 def create_proximity_constraints(shape, in_trans_list):
@@ -1100,3 +1100,311 @@ def create_uv_pin_constraint(shape,
                      f=True)
 
     return out_trans, pin
+
+
+#############################################
+# MATRIX CONSTRAINTS
+#############################################
+
+
+def _world_matrix(node):
+    return om.MMatrix(cmds.getAttr(node + ".worldMatrix[0]"))
+
+
+def connect_decomposed(matrix_plug, driven, channels="srt"):
+    """Drive the channels of a transform from a matrix plug.
+
+    Args:
+        matrix_plug (str): Matrix output plug.
+        driven (str): Driven transform.
+        channels (str, optional): Any of "s", "r", "t" and "h" (shear).
+
+    Returns:
+        str: The decomposeMatrix node.
+    """
+    decompose = cmds.createNode(
+        "decomposeMatrix", name=driven.split("|")[-1] + "_decompMatrix"
+    )
+    cmds.connectAttr(matrix_plug, decompose + ".inputMatrix")
+    for channel, plug in (
+        ("t", "translate"),
+        ("r", "rotate"),
+        ("s", "scale"),
+        ("h", "shear"),
+    ):
+        if channel in channels:
+            cmds.connectAttr(
+                "{}.output{}".format(decompose, plug.capitalize()),
+                "{}.{}".format(driven, plug),
+                force=True,
+            )
+    return decompose
+
+
+# backward compatibility: the private name used before connect_decomposed
+_connect_decomposed = connect_decomposed
+
+
+def _offset_matrix(driver, driven_matrix):
+    """Matrix of the driven relative to the driver, in world space."""
+    return list(driven_matrix * _world_matrix(driver).inverse())
+
+
+def matrix_constraint(driver, driven, channels="srt", offset=False):
+    """Drive a transform from another one's world matrix, without constraints.
+
+    Uses a multMatrix and a decomposeMatrix node.
+
+    Args:
+        driver (str): Driver transform.
+        driven (str): Driven transform.
+        channels (str, optional): Any of "s", "r" and "t".
+        offset (bool, optional): Keep the current offset to the driver.
+
+    Returns:
+        str: The multMatrix node.
+    """
+    driver = str(driver)
+    driven = str(driven)
+    mult = cmds.createNode("multMatrix", name=driven.split("|")[-1] + "_multMatrix")
+    index = 0
+    if offset:
+        cmds.setAttr(
+            mult + ".matrixIn[0]",
+            _offset_matrix(driver, _world_matrix(driven)),
+            type="matrix",
+        )
+        index = 1
+    cmds.connectAttr(driver + ".worldMatrix[0]", "{}.matrixIn[{}]".format(mult, index))
+    cmds.connectAttr(
+        driven + ".parentInverseMatrix[0]",
+        "{}.matrixIn[{}]".format(mult, index + 1),
+    )
+    connect_decomposed(mult + ".matrixSum", driven, channels)
+    return mult
+
+
+def matrix_blend_constraint(
+    drivers,
+    driven,
+    weights=None,
+    channels="rt",
+    offset=False,
+    host=None,
+    weight_names=None,
+):
+    """Drive a transform from a weighted blend of world matrices.
+
+    Uses a wtAddMatrix node. The weights are equal when not given.
+
+    Args:
+        drivers (list): Driver transforms.
+        driven (str): Driven transform.
+        weights (list, optional): One weight per driver.
+        channels (str, optional): Any of "s", "r" and "t".
+        offset (bool, optional): Keep the current offset to each driver.
+        host (str, optional): Node to get one keyable weight attribute per
+            driver.
+        weight_names (list, optional): Names of the host weight attributes.
+            Defaults to "<driver>_weight".
+
+    Returns:
+        str: The wtAddMatrix node.
+
+    Raises:
+        ValueError: If weights or weight_names don't match the drivers.
+    """
+    drivers = [str(driver) for driver in drivers]
+    driven = str(driven)
+    if weights is None:
+        weights = [1.0 / len(drivers)] * len(drivers)
+    if len(weights) != len(drivers):
+        raise ValueError("One weight per driver is needed")
+    if weight_names is None:
+        weight_names = [driver.split("|")[-1] + "_weight" for driver in drivers]
+    if len(weight_names) != len(drivers):
+        raise ValueError("One weight name per driver is needed")
+    blend = cmds.createNode("wtAddMatrix", name=driven.split("|")[-1] + "_wtAddMatrix")
+    driven_matrix = _world_matrix(driven) if offset else None
+    for index, (driver, weight) in enumerate(zip(drivers, weights)):
+        element = "{}.wtMatrix[{}]".format(blend, index)
+        source = driver + ".worldMatrix[0]"
+        if offset:
+            mult = cmds.createNode(
+                "multMatrix",
+                name=driver.split("|")[-1] + "_offsetMultMatrix",
+            )
+            cmds.setAttr(
+                mult + ".matrixIn[0]",
+                _offset_matrix(driver, driven_matrix),
+                type="matrix",
+            )
+            cmds.connectAttr(source, mult + ".matrixIn[1]")
+            source = mult + ".matrixSum"
+        cmds.connectAttr(source, element + ".matrixIn")
+        if host:
+            attr = "{}.{}".format(host, weight_names[index])
+            if not cmds.attributeQuery(
+                weight_names[index], node=str(host), exists=True
+            ):
+                cmds.addAttr(
+                    str(host),
+                    longName=weight_names[index],
+                    attributeType="float",
+                    minValue=0.0,
+                    maxValue=1.0,
+                    keyable=True,
+                )
+            cmds.setAttr(attr, weight)
+            cmds.connectAttr(attr, element + ".weightIn")
+        else:
+            cmds.setAttr(element + ".weightIn", weight)
+    mult = cmds.createNode(
+        "multMatrix", name=driven.split("|")[-1] + "_blendMultMatrix"
+    )
+    cmds.connectAttr(blend + ".matrixSum", mult + ".matrixIn[0]")
+    cmds.connectAttr(driven + ".parentInverseMatrix[0]", mult + ".matrixIn[1]")
+    connect_decomposed(mult + ".matrixSum", driven, channels)
+    return blend
+
+
+def _surface_shape(slide_surface):
+    """Get the shape of a NURBS surface transform or shape."""
+    shape = str(slide_surface)
+    if cmds.nodeType(shape) == "transform":
+        shape = cmds.listRelatives(shape, shapes=True, fullPath=True)[0]
+    return shape
+
+
+def _closest_surface_point(position_plug, shape, name):
+    """Create the closest point and its surface info for a position plug."""
+    closest = cmds.createNode("closestPointOnSurface", name=name + "_cps")
+    cmds.connectAttr(shape + ".worldSpace[0]", closest + ".inputSurface")
+    cmds.connectAttr(position_plug, closest + ".inPosition")
+    info = cmds.createNode("pointOnSurfaceInfo", name=name + "_posi")
+    cmds.connectAttr(shape + ".worldSpace[0]", info + ".inputSurface")
+    cmds.connectAttr(closest + ".parameterU", info + ".parameterU")
+    cmds.connectAttr(closest + ".parameterV", info + ".parameterV")
+    return closest, info
+
+
+def surface_distance(transform_node, slide_surface):
+    """Measure the signed distance of a transform to a NURBS surface.
+
+    Args:
+        transform_node (str): Transform.
+        slide_surface (str): NURBS surface transform or shape.
+
+    Returns:
+        str: Plug of the distance along the surface normal at the closest
+            point.
+    """
+    transform_node = str(transform_node)
+    name = transform_node.split("|")[-1] + "_surface"
+    shape = _surface_shape(slide_surface)
+    decompose = cmds.createNode("decomposeMatrix", name=name + "Decomp")
+    cmds.connectAttr(transform_node + ".worldMatrix[0]", decompose + ".inputMatrix")
+    _, info = _closest_surface_point(decompose + ".outputTranslate", shape, name)
+    delta = cmds.createNode("plusMinusAverage", name=name + "Delta")
+    cmds.setAttr(delta + ".operation", 2)
+    cmds.connectAttr(decompose + ".outputTranslate", delta + ".input3D[0]")
+    cmds.connectAttr(info + ".position", delta + ".input3D[1]")
+    dot = cmds.createNode("vectorProduct", name=name + "Distance")
+    cmds.setAttr(dot + ".operation", 1)
+    cmds.connectAttr(delta + ".output3D", dot + ".input1")
+    cmds.connectAttr(info + ".normalizedNormal", dot + ".input2")
+    return dot + ".outputX"
+
+
+def surface_slide(driver, slider, slide_surface, offset_attr=None):
+    """Slide a transform on a NURBS surface, following a driver.
+
+    The slider sits on the closest surface point to the driver, moved along
+    the surface normal by the driver's distance to the surface at build
+    time, plus the offset attribute. So at rest the slider is on the
+    driver, and when the driver moves the slider keeps that distance to the
+    surface. Z points along the surface normal and Y toward the driver's Y
+    axis. No constraint nodes are used.
+
+    Args:
+        driver (str): Driver transform.
+        slider (str): Driven transform.
+        slide_surface (str): NURBS surface transform or shape.
+        offset_attr (str, optional): Plug adding to the distance from the
+            surface.
+
+    Returns:
+        dict: The created nodes, by role.
+    """
+    driver = str(driver)
+    slider = str(slider)
+    name = slider.split("|")[-1]
+    shape = _surface_shape(slide_surface)
+    position = cmds.xform(driver, query=True, worldSpace=True, translation=True)
+    point, normal, _, _ = surface.get_closest_point_normal(shape, position)
+    rest = sum((position[i] - point[i]) * normal[i] for i in range(3))
+    if not cmds.attributeQuery("restDistance", node=slider, exists=True):
+        cmds.addAttr(slider, longName="restDistance", attributeType="double")
+    cmds.setAttr(slider + ".restDistance", rest)
+
+    nodes = {}
+    decompose = cmds.createNode("decomposeMatrix", name=name + "_driverDecomp")
+    cmds.connectAttr(driver + ".worldMatrix[0]", decompose + ".inputMatrix")
+    closest, info = _closest_surface_point(
+        decompose + ".outputTranslate", shape, name
+    )
+    nodes.update(decompose=decompose, closest=closest, info=info)
+
+    # distance along the normal: rest + offset
+    distance = cmds.createNode("plusMinusAverage", name=name + "_distance")
+    cmds.connectAttr(slider + ".restDistance", distance + ".input1D[0]")
+    if offset_attr:
+        cmds.connectAttr(str(offset_attr), distance + ".input1D[1]")
+    lift = cmds.createNode("multiplyDivide", name=name + "_lift")
+    cmds.connectAttr(info + ".normalizedNormal", lift + ".input1")
+    for axis in "XYZ":
+        cmds.connectAttr(distance + ".output1D", lift + ".input2" + axis)
+    world = cmds.createNode("plusMinusAverage", name=name + "_position")
+    cmds.connectAttr(info + ".position", world + ".input3D[0]")
+    cmds.connectAttr(lift + ".output", world + ".input3D[1]")
+    nodes.update(distance=distance, lift=lift, position=world)
+
+    # Z on the normal, X = driver Y x normal, Y = normal x X
+    driver_up = cmds.createNode("vectorProduct", name=name + "_driverUp")
+    cmds.setAttr(driver_up + ".operation", 3)
+    cmds.setAttr(driver_up + ".input1", 0, 1, 0)
+    cmds.setAttr(driver_up + ".normalizeOutput", True)
+    cmds.connectAttr(driver + ".worldMatrix[0]", driver_up + ".matrix")
+    x_axis = cmds.createNode("vectorProduct", name=name + "_xAxis")
+    cmds.setAttr(x_axis + ".operation", 2)
+    cmds.setAttr(x_axis + ".normalizeOutput", True)
+    cmds.connectAttr(driver_up + ".output", x_axis + ".input1")
+    cmds.connectAttr(info + ".normalizedNormal", x_axis + ".input2")
+    y_axis = cmds.createNode("vectorProduct", name=name + "_yAxis")
+    cmds.setAttr(y_axis + ".operation", 2)
+    cmds.setAttr(y_axis + ".normalizeOutput", True)
+    cmds.connectAttr(info + ".normalizedNormal", y_axis + ".input1")
+    cmds.connectAttr(x_axis + ".output", y_axis + ".input2")
+    matrix = cmds.createNode("fourByFourMatrix", name=name + "_matrix")
+    # plusMinusAverage children are lower case: output3Dx
+    for row, (source, axes) in enumerate(
+        (
+            (x_axis + ".output", "XYZ"),
+            (y_axis + ".output", "XYZ"),
+            (info + ".normalizedNormal", "XYZ"),
+            (world + ".output3D", "xyz"),
+        )
+    ):
+        for column, axis in enumerate(axes):
+            cmds.connectAttr(
+                "{}{}".format(source, axis),
+                "{}.in{}{}".format(matrix, row, column),
+            )
+    mult = cmds.createNode("multMatrix", name=name + "_multMatrix")
+    cmds.connectAttr(matrix + ".output", mult + ".matrixIn[0]")
+    cmds.connectAttr(slider + ".parentInverseMatrix[0]", mult + ".matrixIn[1]")
+    connect_decomposed(mult + ".matrixSum", slider, "rt")
+    nodes.update(
+        driver_up=driver_up, x_axis=x_axis, y_axis=y_axis, matrix=matrix, mult=mult
+    )
+    return nodes

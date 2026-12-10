@@ -26,15 +26,22 @@ Welcome to mGear: Rigging Framework for Autodesk Maya
    overview
    quickStart
    official-unofficial-workflow
-   framework
-   solvers
+   shifterUserDocumentation
    animbitsUserDocumentation
+   animPickerUserDocumentation
    rigbitsUserDocumentation
+   utilbitsUserDocumentation
    ueGearUserDocumentation
    crankUserDocumentation
-   shifterUserDocumentation
+   flexUserDocumentation
+   simpleRigUserDocumentation
+   skinningUserDocumentation
    shifterComponentReference
-   synopticUserDocumentation
+   shifterComponentDevelopment
+   viewportMenu
+   fileDrop
+   framework
+   solvers
    videoTutorials
    FAQ
    releaseLog

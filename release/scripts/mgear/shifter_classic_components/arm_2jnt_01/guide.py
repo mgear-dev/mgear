@@ -61,6 +61,8 @@ class Guide(guide.ComponentGuide):
             "crv",
             [self.root, self.elbow, self.wrist, self.eff])
 
+        self.addUpvLocator(self.elbow, self.wrist, self.eff)
+
     def addParameters(self):
         """Add the configurations settings"""
 

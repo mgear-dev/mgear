@@ -4,12 +4,15 @@
 # GLOBAL
 #############################################
 import collections
+
+import maya.cmds as cmds
+from maya.api import OpenMaya
+
 import mgear
 import mgear.pymaya as pm
-import maya.cmds as cmds
 import mgear.pymaya.datatypes as datatypes
-from maya.api import OpenMaya
-from .six import string_types
+from mgear.core import utils
+string_types = str
 
 #############################################
 # NODE
@@ -32,28 +35,38 @@ def addAttribute(
     channelBox=False,
     softMinValue=None,
     softMaxValue=None,
+    usedAsColor=None,
+    childSuffixes=None,
 ):
-    """Add attribute to a node
+    """Add attribute to a node.
 
-    Arguments:
-        node (dagNode): The object to add the new attribute.
+    Args:
+        node (dagNode or str): The object to add the new attribute.
         longName (str): The attribute name.
         attributeType (str): The Attribute Type. Exp: 'string', 'bool',
-            'long', etc..
-        value (float or int): The default value.
-        niceName (str): The attribute nice name. (optional)
-        shortName (str): The attribute short name. (optional)
-        minValue (float or int): minimum value. (optional)
-        maxValue (float or int): maximum value. (optional)
-        keyable (bool): Set if the attribute is keyable or not. (optional)
-        readable (bool): Set if the attribute is readable or not. (optional)
-        storable (bool): Set if the attribute is storable or not. (optional)
-        writable (bool): Set if the attribute is writable or not. (optional)
-        channelBox (bool): Set if the attribute is in the channelBox or not,
-            when the attribute is not keyable. (optional)
+            'long', etc.
+        value (float or int or bool or list): The default value.
+        niceName (str, optional): The attribute nice name.
+        shortName (str, optional): The attribute short name.
+        minValue (float or int, optional): Minimum value.
+        maxValue (float or int, optional): Maximum value.
+        keyable (bool): Set if the attribute is keyable or not.
+        readable (bool): Set if the attribute is readable or not.
+        storable (bool): Set if the attribute is storable or not.
+        writable (bool): Set if the attribute is writable or not.
+        channelBox (bool): Set if the attribute is in the channelBox
+            or not, when the attribute is not keyable.
+        softMinValue (float, optional): Lower limit of Maya Attribute
+            Editor sliders.
+        softMaxValue (float, optional): Upper limit of Maya Attribute
+            Editor sliders.
+        usedAsColor (bool, optional): Whether the attribute is a color.
+        childSuffixes (list of str, optional): Child attribute suffixes
+            for compound attributes. Default is XYZ, or RGB if
+            usedAsColor is True.
 
     Returns:
-        str: The long name of the new attribute
+        pm.Attribute: The new attribute.
     """
     if isinstance(node, str):
         try:
@@ -85,15 +98,49 @@ def addAttribute(
     if softMaxValue is not None and softMaxValue is not False:
         data["softMaxValue"] = softMaxValue
 
+    if usedAsColor is not None:
+        data["usedAsColor"] = usedAsColor
+
     data["keyable"] = keyable
     data["readable"] = readable
     data["storable"] = storable
     data["writable"] = writable
 
-    if value is not None and attributeType not in ["string"]:
+    compoundTypes = [
+        "float2",
+        "float3",
+        "double2",
+        "double3",
+        "long2",
+        "long3",
+        "short2",
+        "short3",
+    ]
+
+    if (value is not None) and (attributeType not in compoundTypes + ["string"]):
         data["defaultValue"] = value
 
     node.addAttr(longName, **data)
+
+    # Add compound children.
+    if attributeType in compoundTypes:
+        compoundSize = int(attributeType[-1])
+        childType = attributeType[:-1]
+        childValues = value
+
+        # Resolve defaults if not specified.
+        if value is None:
+            childValues = [None] * compoundSize
+        if childSuffixes is None:
+            childSuffixes = "RGB" if usedAsColor else "XYZ"
+            childSuffixes = list(childSuffixes[:compoundSize])
+
+        for childSuffix, childValue in zip(childSuffixes, childValues):
+            childAttr = f"{longName}{childSuffix}"
+            childData = {"attributeType": childType, "parent": longName}
+            if childValue is not None:
+                childData["defaultValue"] = childValue
+            node.addAttr(childAttr, **childData)
 
     if value is not None:
         node.setAttr(longName, value)
@@ -113,29 +160,32 @@ def addVector3Attribute(
     writable=True,
     niceName=None,
     shortName=None,
-    childLabels=["X", "Y", "Z"],
+    childLabels=("X", "Y", "Z"),
     usedAsColor=False,
     attributeType="float3",
 ):
-    """
-    Add a vector3 attribute to a node
+    """Add a vector3 attribute to a node.
 
-    Arguments:
-        node (dagNode): The object to add the new attribute.
+    Args:
+        node (dagNode or str): The object to add the new attribute.
         longName (str): The attribute name.
-        value (list of flotat): The default value in a list for RGB.
-            exp [1.0, 0.99, 0.13].
-        keyable (bool): Set if the attribute is keyable or not. (optional)
-        readable (bool): Set if the attribute is readable or not. (optional)
-        storable (bool): Set if the attribute is storable or not. (optional)
-        writable (bool): Set if the attribute is writable or not. (optional)
-        niceName (str): The attribute nice name. (optional)
-        shortName (str): The attribute short name. (optional)
+        value (list of float): The default value in a list for RGB.
+            Exp: [1.0, 0.99, 0.13].
+        keyable (bool): Set if the attribute is keyable or not.
+        readable (bool): Set if the attribute is readable or not.
+        storable (bool): Set if the attribute is storable or not.
+        writable (bool): Set if the attribute is writable or not.
+        niceName (str, optional): The attribute nice name.
+        shortName (str, optional): The attribute short name.
 
     Returns:
-        str: The long name of the new attribute
-
+        pm.Attribute: The new attribute.
     """
+    if isinstance(node, str):
+        try:
+            node = pm.PyNode(node)
+        except pm.MayaNodeError:
+            pm.displayError("{} doesn't exist or is not unique".format(node))
     if node.hasAttr(longName):
         mgear.log("Attribute already exists", mgear.sev_error)
         return
@@ -249,9 +299,7 @@ def addEnumAttribute(
     """
 
     if node.hasAttr(longName):
-        mgear.log(
-            "Attribute '" + longName + "' already exists", mgear.sev_warning
-        )
+        mgear.log("Attribute '" + longName + "' already exists", mgear.sev_warning)
         return
 
     data = {}
@@ -303,17 +351,21 @@ def addProxyAttribute(sourceAttrs, targets, duplicatedPolicy=None):
         sourceAttrs = [sourceAttrs]
     for sourceAttr in sourceAttrs:
         for target in targets:
-            attrName = sourceAttr.longName()
-            if target.hasAttr(sourceAttr.longName()):
+            base_name = sourceAttr.longName()
+            attrName = base_name
+            if target.hasAttr(base_name):
                 if duplicatedPolicy == "index":
-                    i = 0
-                    while target.hasAttr(sourceAttr.longName() + str(i)):
-                        i += 1
-                    attrName = sourceAttr.longName() + str(i)
-                elif duplicatedPolicy == "fullName":
-                    attrName = "{}_{}".format(
-                        sourceAttr.nodeName(), sourceAttr.longName()
+                    # Cache existing attrs for faster lookup
+                    target_name = (
+                        target.name() if hasattr(target, "name") else str(target)
                     )
+                    existing_attrs = set(cmds.listAttr(target_name) or [])
+                    i = 0
+                    while f"{base_name}{i}" in existing_attrs:
+                        i += 1
+                    attrName = f"{base_name}{i}"
+                elif duplicatedPolicy == "fullName":
+                    attrName = f"{sourceAttr.nodeName()}_{base_name}"
 
             if not target.hasAttr(attrName):
                 target.addAttr(attrName, pxy=sourceAttr)
@@ -373,20 +425,25 @@ def moveChannel(
 
         newAtt = None
         attrName = attr
-        nName = pm.attributeQuery(
-            at.shortName(), node=at.node(), niceName=True
-        )
+        nName = pm.attributeQuery(at.shortName(), node=at.node(), niceName=True)
         # define duplicated attribute policy
         if sourceNode.name() != targetNode.name():
             # this policy doesn't apply for rearrange channels
             if pm.attributeQuery(attr, node=targetNode, exists=True):
                 if duplicatedPolicy == "index":
+                    # Cache existing attrs for faster lookup
+                    target_name = (
+                        targetNode.name()
+                        if hasattr(targetNode, "name")
+                        else str(targetNode)
+                    )
+                    existing_attrs = set(cmds.listAttr(target_name) or [])
                     i = 0
-                    while targetNode.hasAttr(attr + str(i)):
+                    while f"{attr}{i}" in existing_attrs:
                         i += 1
-                    attrName = attr + str(i)
+                    attrName = f"{attr}{i}"
                 elif duplicatedPolicy == "fullName":
-                    attrName = "{}_{}".format(sourceNode.name(), attr)
+                    attrName = f"{sourceNode.name()}_{attr}"
 
                 elif duplicatedPolicy == "merge":
                     newAtt = pm.PyNode(".".join([targetNode.name(), attr]))
@@ -418,9 +475,7 @@ def moveChannel(
                     kwargs["max"] = max
             elif atType == "enum":
                 en = at.getEnums()
-                oEn = collections.OrderedDict(
-                    sorted(en.items(), key=lambda t: t[1])
-                )
+                oEn = collections.OrderedDict(sorted(en.items(), key=lambda t: t[1]))
                 enStr = ":".join([n for n in oEn])
 
             # delete old attr
@@ -435,7 +490,7 @@ def moveChannel(
                     at=atType,
                     dv=value,
                     k=True,
-                    **kwargs
+                    **kwargs,
                 )
             elif atType == "enum":
                 pm.addAttr(
@@ -549,31 +604,23 @@ def setKeyableAttributes(
 
     """
 
-    localParams = [
-        "tx",
-        "ty",
-        "tz",
-        "ro",
-        "rx",
-        "ry",
-        "rz",
-        "sx",
-        "sy",
-        "sz",
-        "v",
-    ]
+    localParams = {"tx", "ty", "tz", "ro", "rx", "ry", "rz", "sx", "sy", "sz", "v"}
 
     if not isinstance(nodes, list):
         nodes = [nodes]
 
-    for attr_name in params:
-        for node in nodes:
-            node.setAttr(attr_name, lock=False, keyable=True)
+    # Convert params to set for O(1) lookup
+    params_set = set(params)
+    # Pre-compute which attrs to lock (those in localParams but not in params)
+    attrs_to_lock = localParams - params_set
 
-    for attr_name in localParams:
-        if attr_name not in params:
-            for node in nodes:
-                node.setAttr(attr_name, lock=True, keyable=False)
+    # Use cmds for faster attribute setting
+    for node in nodes:
+        node_name = node.name() if hasattr(node, "name") else str(node)
+        for attr_name in params:
+            cmds.setAttr(f"{node_name}.{attr_name}", lock=False, keyable=True)
+        for attr_name in attrs_to_lock:
+            cmds.setAttr(f"{node_name}.{attr_name}", lock=True, keyable=False)
 
 
 def setNotKeyableAttributes(
@@ -604,24 +651,26 @@ def setNotKeyableAttributes(
     if not isinstance(nodes, list):
         nodes = [nodes]
 
-    for attr_name in attributes:
-        for node in nodes:
-            node.setAttr(attr_name, lock=False, keyable=False, cb=True)
+    # Use cmds for faster attribute setting
+    for node in nodes:
+        node_name = node.name() if hasattr(node, "name") else str(node)
+        for attr_name in attributes:
+            cmds.setAttr(f"{node_name}.{attr_name}", lock=False, keyable=False, cb=True)
+
+
+# Rotation order lookup dictionary for O(1) access
+_ROT_ORDER_MAP = {
+    "XYZ": OpenMaya.MEulerRotation.kXYZ,
+    "YZX": OpenMaya.MEulerRotation.kYZX,
+    "ZXY": OpenMaya.MEulerRotation.kZXY,
+    "XZY": OpenMaya.MEulerRotation.kXZY,
+    "YXZ": OpenMaya.MEulerRotation.kYXZ,
+    "ZYX": OpenMaya.MEulerRotation.kZYX,
+}
 
 
 def _to_rot_od(ordstr):
-    if ordstr == "XYZ":
-        return OpenMaya.MEulerRotation.kXYZ
-    if ordstr == "YZX":
-        return OpenMaya.MEulerRotation.kYZX
-    elif ordstr == "ZXY":
-        return OpenMaya.MEulerRotation.kZXY
-    elif ordstr == "XZY":
-        return OpenMaya.MEulerRotation.kXZY
-    elif ordstr == "YXZ":
-        return OpenMaya.MEulerRotation.kYXZ
-    elif ordstr == "ZYX":
-        return OpenMaya.MEulerRotation.kZYX
+    return _ROT_ORDER_MAP.get(ordstr, OpenMaya.MEulerRotation.kXYZ)
 
 
 def setRotOrder(node, s="XYZ"):
@@ -683,17 +732,7 @@ def setInvertMirror(node, invList=None):
 
     """
 
-    aDic = {
-        "tx": "invTx",
-        "ty": "invTy",
-        "tz": "invTz",
-        "rx": "invRx",
-        "ry": "invRy",
-        "rz": "invRz",
-        "sx": "invSx",
-        "sy": "invSy",
-        "sz": "invSz",
-    }
+    aDic = {attr[3:].lower(): attr for attr in MIRROR_CONFIG_CHANNELS}
 
     for axis in invList:
         if axis not in aDic:
@@ -822,6 +861,39 @@ def move_output_connections(source, target, type_filter=None):
         at_name = i[0].shortName()
         pm.disconnectAttr(i[0])
         pm.connectAttr(target.attr(at_name), i[1])
+
+
+def get_attr_info(node, attr):
+    """
+    Returns default, min, and max values of an attribute.
+
+    Args:
+        node (str): Node name, e.g. "control_C1_ctl"
+        attr (str): Attribute name, e.g. "arm_slide"
+
+    Returns:
+        dict: { "default": value or None,
+                "min": value or None,
+                "max": value or None }
+    """
+    info = {"default": None, "min": None, "max": None}
+
+    # Default
+    default = cmds.attributeQuery(attr, node=node, listDefault=True)
+    if default:
+        info["default"] = default[0]
+
+    # Min
+    minimum = cmds.attributeQuery(attr, node=node, minimum=True)
+    if minimum:
+        info["min"] = minimum[0]
+
+    # Max
+    maximum = cmds.attributeQuery(attr, node=node, maximum=True)
+    if maximum:
+        info["max"] = maximum[0]
+
+    return info
 
 
 ##########################################################
@@ -968,9 +1040,7 @@ class FCurveParamDef(ParamDef):
 
     """
 
-    def __init__(
-        self, scriptName, keys=None, interpolation=0, extrapolation=0
-    ):
+    def __init__(self, scriptName, keys=None, interpolation=0, extrapolation=0):
 
         self.scriptName = scriptName
         self.keys = keys
@@ -989,14 +1059,10 @@ class FCurveParamDef(ParamDef):
         """
         attr_name = addAttribute(node, self.scriptName, "double", 0)
 
-        attrDummy_name = addAttribute(
-            node, self.scriptName + "_dummy", "double", 0
-        )
+        attrDummy_name = addAttribute(node, self.scriptName + "_dummy", "double", 0)
 
         for key in self.keys:
-            pm.setDrivenKeyframe(
-                attr_name, cd=attrDummy_name, dv=key[0], v=key[1]
-            )
+            pm.setDrivenKeyframe(attr_name, cd=attrDummy_name, dv=key[0], v=key[1])
 
         # clean dummy attr
         pm.deleteAttr(attrDummy_name)
@@ -1197,32 +1263,25 @@ def reset_selected_channels_value(objects=None, attributes=None):
     if not attributes:
         attributes = getSelectedChannels()
 
-    for obj in objects:
-        for attr in attributes:
-            set_default_value(obj, attr)
+    # one undo step for every channel of every object
+    with utils.undo_chunk("resetChannels"):
+        for obj in objects:
+            node = pm.PyNode(obj)
+            for attr in attributes:
+                set_default_value(node, attr)
 
 
-def reset_SRT(
-    objects=None,
-    attributes=[
-        "tx",
-        "ty",
-        "tz",
-        "rx",
-        "ry",
-        "rz",
-        "sx",
-        "sy",
-        "sz",
-        "v",
-        "ro",
-    ],
-):
+# channels reset by reset_SRT and Smart Reset without channel selection
+SRT_CHANNELS = ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz", "v", "ro")
+
+
+def reset_SRT(objects=None, attributes=SRT_CHANNELS):
     """Reset Scale Rotation and translation attributes to default value
 
     Args:
         objects (None, optional): The objects to reset the channels
-        attribute (list): The attribute to reset
+        attributes (list, optional): The attributes to reset. Default:
+            :data:`SRT_CHANNELS`.
     """
     reset_selected_channels_value(objects, attributes)
 
@@ -1310,9 +1369,7 @@ def get_selected_channels_full_path():
     if node:
         node = node[0]
 
-        collect_attrs(
-            node, attrs, pm.channelBox(get_channelBox(), q=True, sma=True)
-        )
+        collect_attrs(node, attrs, pm.channelBox(get_channelBox(), q=True, sma=True))
 
         # if the attr is from shape node, we need to search in all shapes
         collect_attrs(
@@ -1322,12 +1379,8 @@ def get_selected_channels_full_path():
             shapes=True,
         )
 
-        collect_attrs(
-            node, attrs, pm.channelBox(get_channelBox(), q=True, sha=True)
-        )
-        collect_attrs(
-            node, attrs, pm.channelBox(get_channelBox(), q=True, soa=True)
-        )
+        collect_attrs(node, attrs, pm.channelBox(get_channelBox(), q=True, sha=True))
+        collect_attrs(node, attrs, pm.channelBox(get_channelBox(), q=True, soa=True))
 
     return attrs
 
@@ -1373,8 +1426,7 @@ def getSelectedObjectChannels(oSel=None, userDefine=False, animatable=False):
         oSel = pm.selected()[0]
 
     channels = [
-        x.name().rsplit(".", 1)[1]
-        for x in oSel.listAttr(ud=userDefine, k=animatable)
+        x.name().rsplit(".", 1)[1] for x in oSel.listAttr(ud=userDefine, k=animatable)
     ]
 
     return channels
@@ -1600,9 +1652,7 @@ def connect_message(source, attr):
             raise TypeError("Source attribute is not a message attribute.")
 
         if dest_attr_type != "message":
-            raise TypeError(
-                "Destination attribute is not a message attribute."
-            )
+            raise TypeError("Destination attribute is not a message attribute.")
 
         pm.connectAttr("{}.message".format(src_str), attr_name)
 
@@ -1677,84 +1727,49 @@ def get_alias_for_attr(full_attr_name):
 ##########################################################
 
 
-def add_mirror_config_channels(ctl, conf=[0, 0, 0, 0, 0, 0, 0, 0, 0]):
+MIRROR_CONFIG_CHANNELS = (
+    "invTx",
+    "invTy",
+    "invTz",
+    "invRx",
+    "invRy",
+    "invRz",
+    "invSx",
+    "invSy",
+    "invSz",
+)
+
+
+def add_mirror_config_channels(ctl, conf=None):
     """Add channels to configure the mirror posing
 
+    Channels that the control already has are kept with their value, so it
+    is safe on controls that have only some of them.
+
     Args:
-     ctl (dagNode): Control Object
+        ctl (str or dagNode): Control Object
+        conf (list, optional): Default value of the nine channels, in the
+            order tx, ty, tz, rx, ry, rz, sx, sy, sz. All off by default.
+
+    Returns:
+        list: Names of the created channels.
     """
-    addAttribute(
-        ctl,
-        "invTx",
-        "bool",
-        conf[0],
-        keyable=False,
-        niceName="Invert Mirror TX",
-    )
-    addAttribute(
-        ctl,
-        "invTy",
-        "bool",
-        conf[1],
-        keyable=False,
-        niceName="Invert Mirror TY",
-    )
-    addAttribute(
-        ctl,
-        "invTz",
-        "bool",
-        conf[2],
-        keyable=False,
-        niceName="Invert Mirror TZ",
-    )
-    addAttribute(
-        ctl,
-        "invRx",
-        "bool",
-        conf[3],
-        keyable=False,
-        niceName="Invert Mirror RX",
-    )
-    addAttribute(
-        ctl,
-        "invRy",
-        "bool",
-        conf[4],
-        keyable=False,
-        niceName="Invert Mirror RY",
-    )
-    addAttribute(
-        ctl,
-        "invRz",
-        "bool",
-        conf[5],
-        keyable=False,
-        niceName="Invert Mirror RZ",
-    )
-    addAttribute(
-        ctl,
-        "invSx",
-        "bool",
-        conf[6],
-        keyable=False,
-        niceName="Invert Mirror SX",
-    )
-    addAttribute(
-        ctl,
-        "invSy",
-        "bool",
-        conf[7],
-        keyable=False,
-        niceName="Invert Mirror SY",
-    )
-    addAttribute(
-        ctl,
-        "invSz",
-        "bool",
-        conf[8],
-        keyable=False,
-        niceName="Invert Mirror SZ",
-    )
+    conf = conf or [0] * len(MIRROR_CONFIG_CHANNELS)
+    ctl = str(ctl)
+    created = []
+    for attr, value in zip(MIRROR_CONFIG_CHANNELS, conf):
+        if cmds.attributeQuery(attr, node=ctl, exists=True):
+            continue
+        cmds.addAttr(
+            ctl,
+            longName=attr,
+            niceName="Invert Mirror {}".format(attr[3:].upper()),
+            attributeType="bool",
+            defaultValue=bool(value),
+            keyable=False,
+        )
+        created.append(attr)
+    return created
 
 
 def toggle_bool_attr(attr):
@@ -1762,3 +1777,345 @@ def toggle_bool_attr(attr):
         attr.set(False)
     else:
         attr.set(True)
+
+
+#############################################
+# Ramp attributes
+#############################################
+
+
+def get_ramp(node, attr):
+    """Read the entries of a float ramp attribute.
+
+    Args:
+        node (str): Node name.
+        attr (str): Ramp attribute, can be a nested plug path such as
+            ``drivers[0].driverFalloffRamp``. The entry children are
+            ``<leaf>_Position``, ``<leaf>_FloatValue`` and ``<leaf>_Interp``.
+
+    Returns:
+        list: ``[position, value, interp]`` entries, sorted by position.
+    """
+    plug = "{}.{}".format(node, attr)
+    leaf = attr.split(".")[-1]
+    entries = []
+    for index in cmds.getAttr(plug, multiIndices=True) or []:
+        element = "{}[{}].{}_".format(plug, index, leaf)
+        entries.append(
+            [
+                cmds.getAttr(element + "Position"),
+                cmds.getAttr(element + "FloatValue"),
+                cmds.getAttr(element + "Interp"),
+            ]
+        )
+    return sorted(entries, key=lambda entry: entry[0])
+
+
+def set_ramp(node, attr, entries):
+    """Replace the entries of a float ramp attribute.
+
+    Args:
+        node (str): Node name.
+        attr (str): Ramp attribute, can be a nested plug path.
+        entries (list): ``[position, value, interp]`` entries, as returned
+            by :func:`get_ramp`.
+    """
+    plug = "{}.{}".format(node, attr)
+    leaf = attr.split(".")[-1]
+    for index in cmds.getAttr(plug, multiIndices=True) or []:
+        # "b" is the break flag: "break" is a Python keyword
+        cmds.removeMultiInstance("{}[{}]".format(plug, index), b=True)
+    for index, (position, value, interp) in enumerate(entries):
+        element = "{}[{}].{}_".format(plug, index, leaf)
+        cmds.setAttr(element + "Position", position)
+        cmds.setAttr(element + "FloatValue", value)
+        cmds.setAttr(element + "Interp", int(interp))
+
+
+#############################################
+# cmds attribute helpers (string based)
+#############################################
+
+
+def get_message_inputs(node, attr):
+    """Return the nodes connected to a message attribute, in index order.
+
+    Works with single and multi message attributes.
+
+    Args:
+        node (str): Node name.
+        attr (str): Message attribute name.
+
+    Returns:
+        list: Connected node names (shortest unique path for DAG nodes).
+    """
+    if not cmds.attributeQuery(attr, node=node, exists=True):
+        return []
+    plug = "{}.{}".format(node, attr)
+    # shapes=True: return connected shapes, not their transforms
+    if not cmds.attributeQuery(attr, node=node, multi=True):
+        return (
+            cmds.listConnections(plug, source=True, destination=False, shapes=True)
+            or []
+        )
+    nodes = []
+    for index in cmds.getAttr(plug, multiIndices=True) or []:
+        nodes.extend(
+            cmds.listConnections(
+                "{}[{}]".format(plug, index),
+                source=True,
+                destination=False,
+                shapes=True,
+            )
+            or []
+        )
+    return nodes
+
+
+def connect_messages(nodes, node, attr):
+    """Connect node messages after the last used index of a multi attr.
+
+    Args:
+        nodes (list): Source node names.
+        node (str): Destination node.
+        attr (str): Multi message attribute on the destination node.
+    """
+    plug = "{}.{}".format(node, attr)
+    indices = cmds.getAttr(plug, multiIndices=True) or []
+    index = indices[-1] + 1 if indices else 0
+    for source in nodes:
+        cmds.connectAttr(source + ".message", "{}[{}]".format(plug, index), force=True)
+        index += 1
+
+
+def ls_nodes_with_attr(attr):
+    """Return the nodes holding an attribute, in every namespace.
+
+    Args:
+        attr (str): Attribute name, e.g. a tag attribute.
+
+    Returns:
+        list: Sorted unique node names.
+    """
+    return sorted(
+        set(cmds.ls("*.{}".format(attr), objectsOnly=True, recursive=True) or [])
+    )
+
+
+def get_string_attr(node, attr, default=None):
+    """Return a string attribute value.
+
+    Args:
+        node (str): Node name.
+        attr (str): Attribute name.
+        default (str, optional): Returned when the attribute is missing.
+
+    Returns:
+        str: The value, or ``default``.
+    """
+    if not cmds.attributeQuery(attr, node=node, exists=True):
+        return default
+    return cmds.getAttr("{}.{}".format(node, attr))
+
+
+def set_string_attr(node, attr, value):
+    """Set a string attribute, creating it when missing.
+
+    Args:
+        node (str): Node name.
+        attr (str): Attribute name.
+        value (str): Value.
+    """
+    if not cmds.attributeQuery(attr, node=node, exists=True):
+        cmds.addAttr(node, longName=attr, dataType="string")
+    cmds.setAttr("{}.{}".format(node, attr), value, type="string")
+
+
+def get_unlocked_channels(node, attrs=("translate", "rotate", "scale"), settable=False):
+    """Return the unlocked scalar channels of compound attributes.
+
+    Args:
+        node (str): Node name.
+        attrs (tuple, optional): Compound attributes with X, Y, Z children.
+        settable (bool, optional): Return only the channels that can be set:
+            unlocked and not driven by a connection.
+
+    Returns:
+        list: Channel names, e.g. ``["translateX", "rotateY"]``.
+    """
+    query = {"settable": True} if settable else {"lock": True}
+    return [
+        attr + axis
+        for attr in attrs
+        for axis in "XYZ"
+        if cmds.getAttr("{}.{}{}".format(node, attr, axis), **query) == settable
+    ]
+
+
+def delete_attrs(node, attrs):
+    """Delete the attributes that exist on a node.
+
+    Args:
+        node (str): Node name.
+        attrs (list): Attribute names. Missing ones are skipped.
+    """
+    for attr in attrs:
+        if cmds.attributeQuery(attr, node=node, exists=True):
+            cmds.deleteAttr(node, attribute=attr)
+
+
+def get_connected_input_attributes(node):
+    """Return the top-level attributes of a node with an incoming connection.
+
+    A connection on a compound child or on an array element counts for its
+    top-level attribute. Makes one API query for the whole node, so it is a
+    cheap filter before querying attributes one by one.
+
+    Args:
+        node (str, PyNode or OpenMaya.MFnDependencyNode): The node. Pass a
+            function set the caller already has to skip the name lookup.
+
+    Returns:
+        set: Long and short names of the attributes with an incoming
+            connection on themselves, a child or an element.
+    """
+    if not isinstance(node, OpenMaya.MFnDependencyNode):
+        node = utils.get_dependency_node(str(node))
+    names = set()
+    for plug in node.getConnections():
+        if not plug.isDestination:
+            continue
+        while plug.isChild or plug.isElement:
+            plug = plug.parent() if plug.isChild else plug.array()
+        attr = OpenMaya.MFnAttribute(plug.attribute())
+        names.add(attr.name)
+        names.add(attr.shortName)
+    return names
+
+
+def has_input(plug):
+    """Return True if a plug has an incoming connection.
+
+    Args:
+        plug (str): Plug name, e.g. ``"ctl.translateX"``.
+
+    Returns:
+        bool: True when connected as destination.
+    """
+    return bool(cmds.listConnections(plug, source=True, destination=False))
+
+
+def clear_multi(plug):
+    """Remove every element of a multi attribute, with its connections.
+
+    Args:
+        plug (str): Multi attribute plug, e.g. ``"node.colliders_list"``.
+    """
+    for index in cmds.getAttr(plug, multiIndices=True) or []:
+        cmds.removeMultiInstance("{}[{}]".format(plug, index), **{"break": True})
+
+
+def disconnect_plug_inputs(plug, keep=None):
+    """Disconnect the incoming connections of a plug (cmds version).
+
+    Args:
+        plug (str): Destination plug name.
+        keep (callable, optional): ``keep(source_plug)`` returns True for
+            connections to leave connected.
+
+    Returns:
+        list: The disconnected source plugs.
+    """
+    sources = (
+        cmds.listConnections(plug, source=True, destination=False, plugs=True) or []
+    )
+    removed = []
+    for source in sources:
+        if keep and keep(source):
+            continue
+        cmds.disconnectAttr(source, plug)
+        removed.append(source)
+    return removed
+
+
+def connect_local_transform(source, targets, s=True, r=True, t=True):
+    """Connect the local scale, rotation and translation of a node to others.
+
+    Args:
+        source (str or dagNode): Driver node.
+        targets (list): Driven nodes.
+        s (bool, optional): Connect the scale.
+        r (bool, optional): Connect the rotation.
+        t (bool, optional): Connect the translation.
+    """
+    channels = [
+        channel
+        for channel, flag in (("translate", t), ("scale", s), ("rotate", r))
+        if flag
+    ]
+    for target in targets:
+        for channel in channels:
+            cmds.connectAttr(
+                "{}.{}".format(source, channel),
+                "{}.{}".format(target, channel),
+                force=True,
+            )
+
+
+def hide_shapes(nodes, attr_name, host, value=True, keyable=False):
+    """Drive the shape visibility of nodes with a bool attribute.
+
+    Shapes whose visibility is already connected are skipped.
+
+    Args:
+        nodes (list): Nodes whose shapes to drive.
+        attr_name (str): Bool attribute, added to the host if missing.
+        host (str or dagNode): Node holding the attribute.
+        value (bool, optional): Value of a new attribute.
+        keyable (bool, optional): Make a new attribute keyable.
+
+    Returns:
+        str: The attribute plug.
+    """
+    host = str(host)
+    plug = "{}.{}".format(host, attr_name)
+    if not cmds.attributeQuery(attr_name, node=host, exists=True):
+        cmds.addAttr(
+            host,
+            longName=attr_name,
+            attributeType="bool",
+            defaultValue=value,
+            keyable=keyable,
+        )
+        if not keyable:
+            cmds.setAttr(plug, channelBox=True)
+    for item in nodes:
+        for shape in cmds.listRelatives(str(item), shapes=True, path=True) or []:
+            if not cmds.listConnections(shape + ".visibility", plugs=True):
+                cmds.connectAttr(plug, shape + ".visibility")
+    return plug
+
+
+def keyable_nodes(items):
+    """Return the nodes of a list of items that have keyable attributes.
+
+    Components (``mesh.f[0:10]``), plugs and missing names are dropped.
+    The order is kept and duplicates are removed.
+
+    Args:
+        items (list): Node, component or plug names, e.g. from a selection.
+
+    Returns:
+        list: Node names with at least one keyable, unlocked attribute.
+    """
+    nodes = []
+    seen = set()
+    for item in items or []:
+        if "." in item or item in seen:
+            continue
+        seen.add(item)
+        if not cmds.objExists(item):
+            continue
+        if cmds.listAttr(item, keyable=True, unlocked=True):
+            nodes.append(item)
+    return nodes

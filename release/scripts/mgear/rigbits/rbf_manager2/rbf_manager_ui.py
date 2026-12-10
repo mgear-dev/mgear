@@ -58,7 +58,7 @@ __credits__ = ["Miquel Campos", "Ingo Clemens"]
 
 """
 # python
-import imp
+import importlib.util
 import os
 from functools import partial
 
@@ -76,15 +76,26 @@ import mgear.core.string as mString
 from mgear.core import anim_utils
 from mgear.core import attribute
 from mgear.vendor.Qt import QtWidgets, QtCore, QtCompat
+from mgear.core import pyqt
 
 # from maya.app.general.mayaMixin import MayaQWidgetDockableMixin
-# from mgear.rigbits.six import PY2
 
 
 # rbf
 from mgear.rigbits import rbf_io
 from mgear.rigbits import rbf_node
 from . import widget
+
+
+# Callback node snippet
+CALLBACK_NODE_CODE = r"""
+
+import mgear.pymaya as pm
+for nod in pm.ls(type="mGearWeightDriver"):
+    print( "RBF mgearWeightDriver node {} force evaluation".format(nod.name()))
+    nod.evaluate.set(True)
+
+"""
 
 
 # =============================================================================
@@ -169,9 +180,11 @@ def getEnvironModules():
     extraModulePath = os.environ.get(widget.MGEAR_EXTRA_ENVIRON, None)
     if extraModulePath is None or not os.path.exists(extraModulePath):
         return None
-    exModule = imp.load_source(
+    spec = importlib.util.spec_from_file_location(
         widget.MGEAR_EXTRA_ENVIRON, os.path.abspath(extraModulePath)
     )
+    exModule = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(exModule)
     additionalFuncDict = getattr(exModule, widget.EXTRA_MODULE_DICT, None)
     if additionalFuncDict is None:
         mc.warning(
@@ -355,6 +368,45 @@ class RBFMenuFunction:
 
         return new_path
 
+    def add_RBF_evaluate_callback_node(self, rigTopNode=None):
+
+        if not rigTopNode:
+            sel = pm.selected()
+            if sel:
+                rigTopNode = sel[0]
+            else:
+                pm.displayWarning("Please select the rig top node")
+                return
+
+        if not pm.hasAttr(rigTopNode, "is_rig"):
+            pm.displayWarning("The selected object is not a rig top Node. It is missing the is_rig attribute")
+            return
+
+        def connections(rigTopNode):
+            i = 0
+            while True:
+                try:
+                    pm.connectAttr(
+                        pm.PyNode(cb_node).message,
+                        pm.PyNode(rigTopNode).attr(
+                            "rigScriptNodes[%s]" % str(i)))
+                    break
+                except:
+                    i += 1
+                    if i > 100:
+                        pm.displayWarning("next available reached limit 100")
+                        break
+
+        cb_node = pm.scriptNode(st=1,
+                                beforeScript=CALLBACK_NODE_CODE,
+                                n='rbf_force_eval_cb_node',
+                                stp='python')
+        pm.scriptNode(cb_node, executeBefore=True)
+
+        connections(rigTopNode)
+
+        return cb_node
+
 
 class RBFManagerUI(widget.RBFWidget):
     """A manager for creating, mirroring, importing/exporting poses created
@@ -380,6 +432,7 @@ class RBFManagerUI(widget.RBFWidget):
 
         self.absWorld = True
         self.zeroedDefaults = True
+        self.customNameDefaults = False
         self.currentRBFSetupNodes = []
         self.allSetupsInfo = None
         self.drivenWidget = []
@@ -526,6 +579,10 @@ class RBFManagerUI(widget.RBFWidget):
         driverControl = result["driverControl"]
         driverNode, drivenNode = result["driverNode"], result["drivenNode"]
         driverAttrs, drivenAttrs = result["driverAttrs"], result["drivenAttrs"]
+        # a node added to a setup takes the setup driver attributes, in the
+        # order of the pose inputs it syncs
+        if self.currentRBFSetupNodes and driverAttrs:
+            driverAttrs = self.currentRBFSetupNodes[0].getDriverNodeAttributes()
 
         drivenType = mc.nodeType(drivenNode)
         if drivenType in ["transform", "joint"]:
@@ -534,6 +591,9 @@ class RBFManagerUI(widget.RBFWidget):
             drivenNode_name = drivenNode
 
         # Check if there is an existing rbf node attached
+        if not drivenNode_name:
+            pm.displayWarning("Not Driven Channels Selected")
+            return
         if mc.objExists(drivenNode_name):
             if existing_rbf_setup(drivenNode_name):
                 msg = "Node is already driven by an RBF Setup."
@@ -548,8 +608,20 @@ class RBFManagerUI(widget.RBFWidget):
             drivenNode = rbf_node.addDrivenGroup(drivenNode)
 
         # Create RBFNode instance, apply settings
+        allSetups = sorted(self.allSetupsInfo.keys())
+        if self.customNameDefaults:
+            setupName = ask_for_name()
+            if not setupName:
+                pm.displayInfo("Custom name cancelled. Using Automatic Name")
+            while setupName and setupName in allSetups:
+                pm.displayWarning(f"{setupName} already exists, please select another name.")
+                setupName = ask_for_name()
+
         if not setupName:
-            setupName = "{}_WD".format(driverNode)
+            index = 0
+            while "{}_{:03d}_WD".format(driverNode, index) in allSetups:
+                index += 1
+            setupName = "{}_{:03d}_WD".format(driverNode, index)
         rbfNode = sortRBF(drivenNode, rbfType=rbfType)
         rbfNode.setSetupName(setupName)
         rbfNode.setDriverControlAttr(driverControl)
@@ -602,8 +674,15 @@ class RBFManagerUI(widget.RBFWidget):
         driverNode = self.driverLineEdit.text()
         drivenNode = self.drivenLineEdit.text()
         driverControl = self.controlLineEdit.text()
-        driverSelectedAttrItems = self.driverAttributesWidget.selectedItems()
-        drivenSelectedAttrItems = self.drivenAttributesWidget.selectedItems()
+        # in list order, selectedItems() follows the selection order
+        driverSelectedAttrItems = sorted(
+            self.driverAttributesWidget.selectedItems(),
+            key=self.driverAttributesWidget.row,
+        )
+        drivenSelectedAttrItems = sorted(
+            self.drivenAttributesWidget.selectedItems(),
+            key=self.drivenAttributesWidget.row,
+        )
 
         # Create a default return dictionary with None values
         result = {
@@ -642,19 +721,19 @@ class RBFManagerUI(widget.RBFWidget):
 
     def refreshAllTables(self):
         """Refresh all tables on all the tabs with the latest information"""
-        # Iterate through each tab in the widget
+        # the poses are synced between the setup nodes, so any node with a
+        # driven node fills the driver table
+        for rbfNode in self.currentRBFSetupNodes:
+            if rbfNode.getDrivenNode():
+                self.setDriverTable(rbfNode, rbfNode.getNodeInfo())
+                break
+
+        # each tab shows the poses of its own node
         for index in range(self.rbfTabWidget.count()):
             drivenWidget = self.rbfTabWidget.widget(index)
-            # drivenNodeName = drivenWidget.property("drivenNode")
-
-            # Update table if the rbfNode's drivenNode matches the current tab's drivenNode
-            for rbfNode in self.currentRBFSetupNodes:
-                drivenNodes = rbfNode.getDrivenNode()
-                # if drivenNodes and drivenNodes[0] == drivenNodeName:
-                if drivenNodes:
-                    weightInfo = rbfNode.getNodeInfo()
-                    self.setDriverTable(rbfNode, weightInfo)
-                    self.setDrivenTable(drivenWidget, rbfNode, weightInfo)
+            rbfNode = getattr(drivenWidget, "rbfNode", None)
+            if rbfNode and rbfNode.getDrivenNode():
+                self.setDrivenTable(drivenWidget, rbfNode, rbfNode.getNodeInfo())
 
     @staticmethod
     def determineAttrType(node):
@@ -868,7 +947,7 @@ class RBFManagerUI(widget.RBFWidget):
             str: str set to the lineedit
         """
         selected = mc.ls(sl=True)
-        if not multi:
+        if not multi and selected:
             selected = [selected[0]]
         controlNameData = ", ".join(selected)
         lineEdit.setText(controlNameData)
@@ -910,8 +989,9 @@ class RBFManagerUI(widget.RBFWidget):
         nodeAttrsToDisplay = [
             "{}.{}".format(driverName, attr) for attr in displayAttrs
         ]
+        # in the given order: the driver attributes follow the pose inputs
         attrListWidget.clear()
-        attrListWidget.addItems(sorted(nodeAttrsToDisplay))
+        attrListWidget.addItems(nodeAttrsToDisplay)
         self.highlightListEntries(attrListWidget, displayAttrs)
 
     def setAttributeToAutoSelect(self, attrListWidget):
@@ -1737,7 +1817,7 @@ class RBFManagerUI(widget.RBFWidget):
         for index in range(poseIndices):
             # Apply mirror pose to control
             aRbfNode.recallDriverPose(index)
-            anim_utils.mirrorPose(flip=False, nodes=[driverControl])
+            anim_utils.mirrorPose(flip=False, nodes=[driverControl], key=False)
             mrData = []
             for srcNode, dstValues in setupTargetInfo_dict.items():
                 mrData.extend(
@@ -1824,6 +1904,10 @@ class RBFManagerUI(widget.RBFWidget):
         """
         self.zeroedDefaults = toggleState
 
+    def _on_custom_names_toggled(self, checked):
+
+        self.customNameDefaults = checked
+
     # signal management -------------------------------------------------------
     def connectSignals(self):
         """connect all the signals in the UI
@@ -1864,7 +1948,7 @@ class RBFManagerUI(widget.RBFWidget):
             partial(self.setNodeToField, self.driverLineEdit)
         )
         self.setDrivenButton.clicked.connect(
-            partial(self.setNodeToField, self.drivenLineEdit, multi=True)
+            partial(self.setNodeToField, self.drivenLineEdit)
         )
         self.allButton.clicked.connect(self.setDriverControlLineEdit)
         self.addDrivenButton.clicked.connect(self.addNewDriven)
@@ -1968,6 +2052,10 @@ class RBFManagerUI(widget.RBFWidget):
         file.addAction(
             "Update file to mGear Weight Driver Variant",
             self.menuFunc.update_rbf_solver_reference)
+        file.addSeparator()
+        file.addAction(
+            "Add RBF Callback Node To Force Evaluation",
+            self.menuFunc.add_RBF_evaluate_callback_node)
         # mirror --------------------------------------------------------------
         mirrorMenu = mainMenuBar.addMenu("Mirror")
         mirrorMenu1 = mirrorMenu.addAction("Mirror Setup", self.mirrorSetup)
@@ -1991,6 +2079,14 @@ class RBFManagerUI(widget.RBFWidget):
         zeroedDefaultsMenuItem.setChecked(True)
 
         worldSpaceMenuItem.setToolTip(toolTip)
+
+        menuLabel = "Promp Custom Names"
+        self.customNamesItem = settingsMenu.addAction(menuLabel)
+
+        self.customNamesItem.setCheckable(True)
+        self.customNamesItem.setChecked(False)
+
+        self.customNamesItem.toggled.connect(self._on_custom_names_toggled)
 
         # show override -------------------------------------------------------
         additionalFuncDict = getEnvironModules()
@@ -2017,3 +2113,51 @@ class RBFManagerUI(widget.RBFWidget):
             if event.buttons() == QtCore.Qt.NoButton:
                 pos = event.pos()
                 self.mousePosition.emit(pos.x(), pos.y())
+
+
+class NameInputDialog(QtWidgets.QDialog):
+
+    def __init__(self, parent=pyqt.maya_main_window()):
+        super(NameInputDialog, self).__init__(parent)
+
+        self.setWindowTitle("Enter Name")
+        self.setModal(True)
+
+        # Remove the "?" help button
+        self.setWindowFlags(
+            self.windowFlags()
+            & ~QtCore.Qt.WindowContextHelpButtonHint
+        )
+
+        layout = QtWidgets.QVBoxLayout(self)
+
+        # Line edit
+        self.line_edit = QtWidgets.QLineEdit()
+        self.line_edit.setPlaceholderText(
+            "<name>_<side><int>   //  skirt_L0"
+        )
+        layout.addWidget(self.line_edit)
+
+        # Buttons
+        btn_box = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok
+            | QtWidgets.QDialogButtonBox.Cancel
+        )
+        layout.addWidget(btn_box)
+
+        btn_box.accepted.connect(self.accept)
+        btn_box.rejected.connect(self.reject)
+
+    def get_text(self):
+        """Return the string normalized as a valid Maya name."""
+        return mString.normalize2(self.line_edit.text())
+
+
+def ask_for_name():
+    dlg = NameInputDialog()
+    result = dlg.exec()
+
+    if result == QtWidgets.QDialog.Accepted:
+        return dlg.get_text()
+
+    return None

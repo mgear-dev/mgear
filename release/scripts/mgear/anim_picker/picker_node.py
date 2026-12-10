@@ -1,17 +1,14 @@
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-from __future__ import unicode_literals
-
 # python
-import sys
 import os
+import ast
+import json
 
 # dcc
 from maya import cmds
 import mgear.pymaya as pm
 
-# anim picker
+# mgear
+import mgear
 import mgear.anim_picker
 from .handlers import maya_handlers
 from .handlers import file_handlers
@@ -109,11 +106,10 @@ class DataNode(object):
         return cmds.referenceQuery(self.name, inr=True)
 
     def _assert_not_referenced(self):
-        assert (
-            self.is_referenced
-        ), "Data node '{}' is referenced, and can not \
-        be modified.".format(
-            self.name
+        assert not self.is_referenced(), (
+            "Data node '{}' is referenced, and can not be modified.".format(
+                self.name
+            )
         )
 
     def create(self, node=None):
@@ -131,7 +127,7 @@ class DataNode(object):
         if node:
             if node.hasAttr("picker_datas_node"):
                 pm.displayWarning(
-                    "{} have anim picker data".formant(node.name())
+                    "{} have anim picker data".format(node.name())
                 )
             else:
                 node = node.name()
@@ -139,13 +135,16 @@ class DataNode(object):
         else:
             # Abort if node already exists
             if cmds.objExists(self.name):
-                sys.stderr.write("node '{}' already exists.".format(self.name))
+                mgear.log(
+                    "node '{}' already exists.".format(self.name),
+                    mgear.sev_warning,
+                )
                 return self.name
 
             # Create data node (render sphere for outliner "icon")
             shp = cmds.createNode("renderSphere")
             cmds.setAttr("{}.radius".format(shp), 0)
-            cmds.setAttr("{}.v".format(shp, 0))
+            cmds.setAttr("{}.v".format(shp), 0)
 
             # Rename data node
             node = cmds.listRelatives(shp, p=True)[0]
@@ -230,20 +229,65 @@ class DataNode(object):
             file_handlers.write_data_file(file_path, data=data)
             self._set_str_attr(self.__FILE_ATTR__, value=file_path)
 
-        # Write data to node attribute
+        # Write data to node attribute as JSON
         if to_node:
-            self._set_str_attr(self.__DATAS_ATTR__, value=data)
+            self._set_str_attr(self.__DATAS_ATTR__, value=json.dumps(data))
+            self.set_version()
 
     def read_data_from_node(self):
         """Read data from data node or data file"""
         # Init data dict
         data = {}
 
-        # Get data from attribute
+        # Get data from attribute (stored as JSON)
         attr_data = self._get_attr(self.__DATAS_ATTR__)
         if attr_data:
-            data = eval(attr_data)
+            try:
+                data = json.loads(attr_data)
+            except (ValueError, TypeError):
+                # Pre-2.0 embedded pickers stored a stringified Python
+                # literal; fall back to migrating it in memory on open.
+                data = self._read_legacy_node_data(attr_data)
 
+        return data
+
+    def _read_legacy_node_data(self, attr_data):
+        """Parse pre-2.0 embedded picker data (a Python-literal string).
+
+        Older anim_picker stored the node's picker data as a stringified
+        Python literal read back with ``eval()``. Version 2.0 switched to
+        JSON, so such data no longer parses as JSON. This migrates it in
+        memory on open (never rewriting the node, so it also works on
+        referenced rigs) using ``ast.literal_eval``, which evaluates only
+        literals and runs no code -- keeping the "no arbitrary code
+        execution on load" guarantee that motivated the JSON switch.
+
+        Args:
+            attr_data (str): The raw string stored on the data node.
+
+        Returns:
+            dict: The migrated picker data, or an empty dict if the string
+            could not be parsed as a Python literal.
+        """
+        try:
+            data = ast.literal_eval(attr_data)
+        except (ValueError, SyntaxError, TypeError) as exc:
+            mgear.log(
+                "anim_picker: could not parse picker data on '{}' as JSON "
+                "or legacy Python literal, ignoring it ({})".format(
+                    self.name, exc
+                ),
+                mgear.sev_warning,
+            )
+            return {}
+
+        if not isinstance(data, dict):
+            return {}
+
+        mgear.log(
+            "anim_picker: migrated legacy embedded picker data on '{}' "
+            "in memory (re-export to store it as JSON)".format(self.name)
+        )
         return data
 
     def read_data_from_file(self):
@@ -298,3 +342,36 @@ class DataNode(object):
         attrPlug = "{}.{}".format(self.name, self.__VERSION_ATTR__)
         cmds.setAttr(attrPlug, k=False, l=False)
         cmds.setAttr(attrPlug, str(version), l=True, type="string")
+
+
+def create_picker_from_file(path, namespace=None, node_name=None):
+    """Create or update a picker data node from a .pkr file.
+
+    No dialog is shown. The file path is kept in the data, so images saved
+    next to the .pkr are found, and in the node's file attribute (with the
+    path tokens of ``file_handlers``).
+
+    Args:
+        path (str): Anim Picker (.pkr) file path.
+        namespace (str, optional): Namespace of the rig the picker drives.
+            None or "Root" for no namespace.
+        node_name (str, optional): Picker node name. Default is
+            ``DataNode.__NODE__``.
+
+    Returns:
+        str: The picker data node name.
+    """
+    data = file_handlers.read_data_file(path)
+    data["source_file_path"] = path
+    name = node_name or DataNode.__NODE__
+    if namespace and namespace != "Root" and cmds.namespace(exists=namespace):
+        name = "{}:{}".format(namespace, name)
+    data_node = DataNode(name=name)
+    if not data_node.exists():
+        data_node.create()
+    data_node.set_data(data)
+    data_node.write_data(to_node=True, to_file=False)
+    data_node._set_str_attr(
+        DataNode.__FILE_ATTR__, file_handlers.replace_path_with_token(path)
+    )
+    return data_node.name

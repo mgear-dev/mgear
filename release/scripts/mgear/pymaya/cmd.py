@@ -7,6 +7,7 @@ from maya.api import OpenMaya
 import functools
 import inspect
 import pprint
+import re
 from . import bind
 from .geometry import MeshEdge, MeshVertex, MeshFace, BindGeometry
 
@@ -14,6 +15,10 @@ from .geometry import MeshEdge, MeshVertex, MeshFace, BindGeometry
 __all__ = []
 __DO_NOT_CAST_FUNCS = set()
 __SCOPE_ATTR_FUNCS = {"listAttr"}
+# Characters that can't be in a node, attribute or component name. Strings
+# holding one (messages such as "Connected a.tx to b.tx", file paths) are
+# returned as they are, without the expensive failing PyNode lookup.
+_NOT_A_NAME = re.compile(r"[\s/\\]")
 
 
 SCOPE_ATTR = 0
@@ -231,6 +236,8 @@ def _name_to_obj(arg, scope=SCOPE_NODE, known_node=None):
         )
 
     if isinstance(arg, str):
+        if _NOT_A_NAME.search(arg):
+            return arg
         node_name = (
             "{}.{}".format(known_node, arg)
             if scope == SCOPE_ATTR and known_node
@@ -273,7 +280,7 @@ def _pymaya_cmd_wrap(func, wrap_object=True, scope=SCOPE_NODE):
         # Constraints
         if (
             func.__name__.endswith("Constraint")
-            and "query" not in kwargs.keys()
+            and "query" not in kwargs
         ):
             res = res[0] if res else None
 
@@ -800,6 +807,85 @@ def select(*args, **kwargs):
     """Wrapper for cmds.select() that supports nested lists."""
     args = _flatten_list(args)
     return _name_to_obj(cmds.select(*args, **kwargs))
+
+
+def delete(*args, **kwargs):
+    """Wrapper for cmds.delete() that handles empty lists gracefully.
+
+    Maya's delete command shows a warning when called with no arguments or
+    an empty list. This wrapper prevents that by returning early if there's
+    nothing to delete.
+    """
+    args = _flatten_list(_obj_to_name(args))
+    kwargs = _obj_to_name(kwargs)
+
+    # Skip if no objects to delete
+    if not args and not kwargs:
+        return None
+
+    return cmds.delete(*args, **kwargs)
+
+
+# parent flags where the last positional argument is not a new parent
+_PARENT_NO_SKIP_FLAGS = (
+    "world",
+    "w",
+    "addObject",
+    "add",
+    "removeObject",
+    "rm",
+)
+_parent = _pymaya_cmd_wrap(cmds.parent)
+
+
+def parent(*args, **kwargs):
+    """Wrapper for cmds.parent() that skips objects already under the parent.
+
+    Maya 2025 and newer skip an object that is already a child of the given
+    parent with a warning, Maya 2024 and older raise an error. This wrapper
+    skips them with the same warning on every Maya version.
+
+    Args:
+        *args: Objects to parent followed by the new parent. Nested lists
+            are flattened.
+        **kwargs: cmds.parent flags.
+
+    Returns:
+        list: The parented objects, including the skipped ones.
+    """
+    args = _flatten_list(_obj_to_name(args))
+    kwargs = _obj_to_name(kwargs)
+    if len(args) < 2 or any(flag in kwargs for flag in _PARENT_NO_SKIP_FLAGS):
+        return _parent(*args, **kwargs)
+
+    target = cmds.ls(args[-1], long=True)
+    if len(target) != 1:
+        return _parent(*args, **kwargs)
+
+    to_parent = []
+    is_child = []
+    for obj in args[:-1]:
+        current = cmds.listRelatives(obj, parent=True, fullPath=True) or []
+        child = current == target
+        is_child.append(child)
+        if child:
+            displayWarning(
+                "Object, '{}', skipped. It is already a child of the "
+                "parent, '{}'.".format(obj, args[-1])
+            )
+        else:
+            to_parent.append(obj)
+
+    if not any(is_child):
+        return _parent(*args, **kwargs)
+
+    parented = iter(
+        _parent(*(to_parent + [args[-1]]), **kwargs) if to_parent else []
+    )
+    return [
+        _name_to_obj(obj) if child else next(parented)
+        for obj, child in zip(args[:-1], is_child)
+    ]
 
 
 # set Locals dict

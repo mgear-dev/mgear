@@ -143,10 +143,13 @@ This menu is dynamic, and changes based on what kind of controller you have sele
 * **Reset**: Resets the selected control to it's default position (similar to bind pose)
 * **Reset all below**: First does Select Child Controls, and then Reset like above.
 * **Reset translate/rotate/scale**: Same as the normal Reset above, but for translate, rotate and scale specifically.
-* **Mirror**: Mirrors the selected controllers pose over to the opposite side.
-* **Mirror all below**: Same as Mirror, but for all the child controls
+* **Mirror**: Mirrors the selected controllers pose over to the opposite side. Center controls are mirrored onto themselves (flipped).
+* **Mirror all below**: Same as Mirror, for the selected controls and all their child controls. When both sides are included (i.e. from the body control), the sides are swapped, the same as Flip.
 * **Flip**: Flip the selected controllers pose to the other side
-* **Flip all below**: Same as fliip, but for all the child controls
+* **Flip all below**: Same as Flip, for the selected controls and all their child controls
+* **Full Pose**: Mirror L → R, Mirror R → L or Flip the whole pose of every rig with a selected control. Center controls are flipped. When the rig groups its controls in sets (i.e. face, body), each set has its own submenu to mirror or flip only that part.
+
+  Mirror, Flip and Full Pose work on animated poses too. When any of the involved controls has keys or is on an animation layer, every value they set is keyed at the current frame, also on the controls without keys yet, so the pose stays consistent. The viewport says what was keyed. Channels driven by set driven keys or constraints are skipped.
 * **Rotate Order switch**: Change the rotate order, while attempting to keep animation intact
 
 **Host Viewport Menu**
@@ -157,6 +160,8 @@ This menu is dynamic, and changes based on what kind of controller you have sele
 * **Parent [various]**: Drop down menus for various controllers, such as the IK controller, that set what space that controller follows. You can, for instance switch between the arm's IK controller following the shoulder, body or global controller. If you have keyframes on the component already, this will add keyframes before and after the switch.
 * **Select all controls**: Selects all the controllers of the rig
 * **Keyframe child controls**: Keyframes all the child controls of the current selection
+
+Tools, custom steps and Shifter components can add their own items to this menu. See :doc:`viewportMenu`.
 
 
 Anim Picker

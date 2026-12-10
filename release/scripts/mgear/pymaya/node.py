@@ -262,12 +262,22 @@ class _Node(base.Node):
         try:
             return super(_Node, self).__getattribute__(name)
         except AttributeError:
-            nfnc = super(_Node, self).__getattribute__("name")
-            if cmds.ls("{}.{}".format(nfnc(), name)):
+            # Fast path: an attribute of this node, resolved through the API
+            # (long or short name). Aliases, arrays and shape attributes
+            # fall through to the string checks below.
+            fn_dg = super(_Node, self).__getattribute__("_Node__fn_dg")
+            if fn_dg.hasAttribute(name):
                 return super(_Node, self).__getattribute__("attr")(name)
-            elif cmds.ls("{}.{}[:]".format(nfnc(), name)):
-                return geometry.BindGeometry("{}.{}[:]".format(nfnc(), name))
-            elif self.__is_transform:
+            nfnc = super(_Node, self).__getattribute__("name")
+            node_name = nfnc()  # Cache name() call
+            # Use objExists instead of ls - much faster for existence check
+            attr_path = f"{node_name}.{name}"
+            if cmds.objExists(attr_path):
+                return super(_Node, self).__getattribute__("attr")(name)
+            array_path = f"{node_name}.{name}[:]"
+            if cmds.objExists(array_path):
+                return geometry.BindGeometry(array_path)
+            if self.__is_transform:
                 sp = self.getShape()
                 if sp:
                     sym = getattr(sp, name, None)
@@ -499,23 +509,29 @@ class _Node(base.Node):
         kwargs.pop("ln", None)
         kwargs.pop("longName", None)
         kwargs["longName"] = name
-        return cmd.addAttr(self.name(), **kwargs)
+        cmd.addAttr(self.name(), **kwargs)
+        try:
+            return self.attr(name)
+        except exception.MayaAttributeError:
+            # For things like vector3 builders, just let creation succeed
+            # and don't force a wrapped plug.
+            return None
 
     def getAttr(self, name, **kwargs):
-        return cmd.getAttr("{}.{}".format(self.name(), name), **kwargs)
+        return cmd.getAttr(f"{self.name()}.{name}", **kwargs)
 
     def setAttr(self, name, *args, **kwargs):
-        return cmd.setAttr("{}.{}".format(self.name(), name), *args, **kwargs)
+        return cmd.setAttr(f"{self.name()}.{name}", *args, **kwargs)
 
     def hasAttr(self, name, checkShape=True):
-        return cmds.objExists("{}.{}".format(self.name(), name))
+        return cmds.objExists(f"{self.name()}.{name}")
 
-    def listAttr(self, **kwargs):
-        return cmd.listAttr(**kwargs)
+    def listAttr(self, *args, **kwargs):
+        return cmd.listAttr(self.name(), *args, **kwargs)
 
     def disconnectAttr(self, attr_name):
         # Construct the full attribute name
-        full_attr = "{}.{}".format(self.name(), attr_name)
+        full_attr = f"{self.name()}.{attr_name}"
 
         # Check if the attribute exists
         if not cmds.objExists(full_attr):
@@ -597,15 +613,21 @@ class _Node(base.Node):
         return self.name().split(word)
 
     def listHistory(self, **kwargs):
-        """Lists the history nodes of the current node, supports all kwargs f
-        rom cmds.listHistory.
+        """Lists the history nodes of the current node, supports all kwargs
+        from cmds.listHistory.
 
         Args:
+            type (str, optional): Filter results to only include nodes of this
+                type. This is a convenience filter applied after querying
+                history (not a native cmds.listHistory flag).
             **kwargs: Keyword arguments to be passed to cmds.listHistory().
 
         Returns:
             list: A list of instances representing the history nodes.
         """
+        # Extract 'type' filter if provided (not a native cmds.listHistory flag)
+        type_filter = kwargs.pop("type", None)
+
         # Get the history nodes using cmds.listHistory() with the provided
         # kwargs
         history = cmds.listHistory(self.name(), **kwargs)
@@ -619,6 +641,9 @@ class _Node(base.Node):
         history_instances = []
         for hist_node in history:
             node_type = cmds.nodeType(hist_node)
+            # Skip if type filter is set and doesn't match
+            if type_filter and node_type != type_filter:
+                continue
             node_class = node_types.getTypeClass(node_type)
             if node_class:
                 history_instances.append(node_class(hist_node))
@@ -630,6 +655,7 @@ class _Node(base.Node):
 
 class _NodeTypes(object):
     __Instance = None
+    __all_node_types = None  # Cache for cmds.allNodeTypes()
 
     def __new__(self):
         if _NodeTypes.__Instance is None:
@@ -637,6 +663,22 @@ class _NodeTypes(object):
             _NodeTypes.__Instance.__types = {}
 
         return _NodeTypes.__Instance
+
+    @staticmethod
+    def _getAllNodeTypes(refresh=False):
+        """Get all Maya node types, cached to avoid repeated calls.
+
+        Args:
+            refresh (bool, optional): Query Maya again, e.g. after a plug-in
+                that adds node types was loaded.
+
+        Returns:
+            set: The node type names.
+        """
+        if refresh or _NodeTypes.__all_node_types is None:
+            from maya import cmds as _cmds
+            _NodeTypes.__all_node_types = set(_cmds.allNodeTypes())
+        return _NodeTypes.__all_node_types
 
     def registerClass(self, typename, cls=None):
         if cls is not None:
@@ -651,14 +693,32 @@ class _NodeTypes(object):
             _New.__name__ = clsname
             self.__types[typename] = _New
 
-    def getTypeClass(self, typename):
+    def getTypeClass(self, typename, validate=True):
+        """Get the wrapper class of a Maya node type.
+
+        Args:
+            typename (str): The Maya node type name.
+            validate (bool, optional): Check that the type exists in Maya
+                before registering a class for it. Pass False when the name
+                comes from Maya itself (e.g. cmds.nodeType).
+
+        Returns:
+            type: The wrapper class, or None if the type doesn't exist.
+        """
         self_types = super(_NodeTypes, self).__getattribute__(
             "_NodeTypes__types"
         )
         if typename in self_types:
             return self_types[typename]
 
-        if typename in cmds.allNodeTypes():
+        # Use cached allNodeTypes to avoid recursion and repeated calls.
+        # On a miss, query Maya again: the type may come from a plug-in
+        # loaded after the cache was filled.
+        if (
+            not validate
+            or typename in _NodeTypes._getAllNodeTypes()
+            or typename in _NodeTypes._getAllNodeTypes(refresh=True)
+        ):
             self.registerClass(typename, cls=None)
             return self_types[typename]
 
@@ -672,6 +732,9 @@ class _NodeTypes(object):
         try:
             return super(_NodeTypes, self).__getattribute__(name)
         except AttributeError:
+            # Python probes (dunders, private names) are never node types.
+            if name.startswith("_"):
+                raise
             tcls = super(_NodeTypes, self).__getattribute__("getTypeClass")(
                 "{}{}".format(name[0].lower(), name[1:])
             )
@@ -732,14 +795,45 @@ class ObjectSet(_Node):
     def __init__(self, nodename_or_mobject):
         super(ObjectSet, self).__init__(nodename_or_mobject)
 
-    def members(self):
-        """
-        Return the members of the set.
+    def members(self, *args, **kwargs):
+        """Return the members of the set.
+
+        Supports a PyMEL-like `flatten=True` in query mode by flattening
+        nested sets in Python (non-destructive).
+
+        Args:
+            *args: Positional args passed to cmds.sets().
+            **kwargs: Keyword args passed to cmds.sets(). Recognized here:
+                flatten (bool): If True, expand nested sets recursively.
 
         Returns:
-            list: A list of members in the set, or an empty list if no members exist.
+            list: Members of the set. Empty list if none.
         """
-        return cmds.sets(self, q=True) or []
+        flatten = bool(kwargs.pop('flatten', False))
+        nodes_only = bool(kwargs.get('nodesOnly', False))
+
+        # Always query members; do not send 'flatten' to cmds.sets.
+        members = cmd.sets(self, q=True, *args, **kwargs) or []
+        if not flatten:
+            return members
+
+        def _is_object_set(node):
+            try:
+                return (cmd.objExists(node) and
+                        cmd.nodeType(node) in ('objectSet', 'partition'))
+            except Exception:
+                return False
+
+        out = []
+        stack = list(members)
+        while stack:
+            n = stack.pop()
+            if _is_object_set(n):
+                sub = cmd.sets(n, q=True, nodesOnly=nodes_only) or []
+                stack.extend(sub)
+            else:
+                out.append(n)
+        return out
 
     def union(self, *other_sets):
         """
@@ -812,8 +906,31 @@ class ObjectSet(_Node):
             # Add objects to the set using cmds.sets
             cmds.sets(objects_to_add, addElement=self.name())
 
+    def addMembers(self, *items):
+
+        self.add(*items)
+
 
 nt.registerClass("objectSet", cls=ObjectSet)
+
+
+# Curve form names, indexed by the MFnNurbsCurve form value.
+CURVE_FORM_NAMES = ("invalid", "open", "closed", "periodic", "last")
+
+
+def curve_form(form):
+    """Return the index and name of an MFnNurbsCurve form value.
+
+    Args:
+        form (int): The ``MFnNurbsCurve.form`` value.
+
+    Returns:
+        tuple: (index, name), e.g. ``(3, "periodic")``. Unknown values give
+            ``(4, "last")``.
+    """
+    if 0 <= form < len(CURVE_FORM_NAMES) - 1:
+        return form, CURVE_FORM_NAMES[form]
+    return 4, CURVE_FORM_NAMES[4]
 
 
 class NurbsCurve(_Node):
@@ -836,17 +953,7 @@ class NurbsCurve(_Node):
         return self.__fn_curve.getPointAtParam(p, mspace)
 
     def form(self):
-        frm = self.__fn_curve.form
-        if frm == OpenMaya.MFnNurbsCurve.kInvalid:
-            return attr.EnumValue(0, "invalid")
-        elif frm == OpenMaya.MFnNurbsCurve.kOpen:
-            return attr.EnumValue(1, "open")
-        elif frm == OpenMaya.MFnNurbsCurve.kClosed:
-            return attr.EnumValue(2, "closed")
-        elif frm == OpenMaya.MFnNurbsCurve.kPeriodic:
-            return attr.EnumValue(3, "periodic")
-        else:
-            return attr.EnumValue(4, "last")
+        return attr.EnumValue(*curve_form(self.__fn_curve.form))
 
     def degree(self):
         return self.__fn_curve.degree
@@ -984,4 +1091,6 @@ def BindNode(name):
     if not cmds.objExists(name):
         raise exception.MayaNodeError("No such node '{}'".format(name))
 
-    return nt.getTypeClass(cmds.nodeType(name))(name)
+    # The type comes from Maya, so it exists even if a plug-in that adds it
+    # was loaded after the node type cache was filled.
+    return nt.getTypeClass(cmds.nodeType(name), validate=False)(name)

@@ -12,40 +12,47 @@ def install():
     pm.setParent(mgear.menu_id, menu=True)
     pm.menuItem(divider=True)
     commands = (
-        ("Add NPO", str_add_NPO),
+        ("Add NPO", str_add_NPO, "mgear_add_npo.svg"),
         ("-----", None),
-        (None, gimmick_submenu),
-        # ("Gimmick Setup Tool", str_gimmick_tool),
+        ("Gimmick Joints", str_gimmick_tool, "mgear_gimmick_joints.svg"),
         ("-----", None),
-        ("Mirror Controls Shape", str_mirror_ctls),
-        ("Replace Shape", str_replace_shape),
+        ("Mirror Controls Shape", str_mirror_ctls, "mgear_mirror_controls.svg"),
+        ("Replace Shape", str_replace_shape, "mgear_replace_shape.svg"),
         ("-----", None),
-        ("Match All Transform", str_matchWorldXform),
-        ("Match Pos with BBox", str_matchPosfromBBox),
-        ("Align Ref Axis", str_alignToPointsLoop),
+        ("Match All Transform", str_matchWorldXform, "mgear_match_transform.svg"),
+        ("Match Pos with BBox", str_matchPosfromBBox, "mgear_match_bbox.svg"),
+        ("Align Ref Axis", str_alignToPointsLoop, "mgear_align_ref_axis.svg"),
         ("-----", None),
         (None, pCtl_sub),
         (None, cCtl_sub),
         ("-----", None),
-        ("Duplicate symmetrical", str_duplicateSym),
+        ("Duplicate symmetrical", str_duplicateSym, "mgear_duplicate_sym.svg"),
         ("-----", None),
-        ("RBF Manager2", str_rbf_manager2_ui),
-        ("SDK Manager (BETA)", str_SDK_manager_ui),
+        ("RBF Manager 2.1", str_rbf_manager2_ui, "mgear_rbf_manager.svg"),
+        ("SDK Manager", str_SDK_manager_ui, "mgear_sdk_manager.svg"),
+        ("SDK Creator", str_sdk_creator, "mgear_sdk_creator.svg"),
         ("-----", None),
-        ("Space Manager", str_space_manager),
+        ("Space Manager", str_space_manager, "mgear_space_manager.svg"),
         ("-----", None),
-        ("Space Jumper", str_spaceJump),
-        ("Interpolated Transform", str_createInterpolateTransform),
+        ("Space Jumper", str_spaceJump, "mgear_space_jumper.svg"),
+        ("Interpolated Transform", str_createInterpolateTransform, "mgear_interpolate_transform.svg"),
         (None, connect_submenu),
         ("-----", None),
-        ("Channel Wrangler", str_openChannelWrangler),
+        ("Channel Wrangler", str_openChannelWrangler, "mgear_channel_wrangler.svg"),
         ("-----", None),
-        ("Eyelid Rigger 2.0", str_eye_rigger),
-        ("Facial Rigger 1.0 (Legacy)", str_facial_rigger),
+        ("Facial Rigger 3.0", str_facial_rigger3, "mgear_facial_rigger.svg"),
+        (None, facial_legacy_submenu),
+        ("-----", None),
+        ("Wire to Skinning", str_wire_to_skinning, "mgear_wire_to_skinning.svg"),
+        ("Evaluation Partition", str_evaluation_partition, "mgear_evaluation_partition.svg"),
+        ("Blendshape Setup Transfer", str_blendshape_transfer, "mgear_copy.svg"),
+        ("Lattice IO", str_lattice_io, "mgear_lattice_io.svg"),
+        ("Shrink Wrap IO", str_shrinkwrap_io, "mgear_shrinkwrap_io.svg"),
+        ("Proximity Wrap IO", str_proximitywrap_io, "mgear_proximitywrap_io.svg"),
         ("-----", None),
         ("Proxy Geo", str_proxyGeo, "mgear_proxyGeo_to_next.svg"),
-        ("Proxy Slicer", str_proxySlicer),
-        ("Proxy Slicer Parenting", str_proxySlicer_parent),
+        ("Proxy Slicer", str_proxySlicer, "mgear_proxy_slicer.svg"),
+        ("Proxy Slicer Parenting", str_proxySlicer_parent, "mgear_proxy_slicer.svg"),
     )
 
     mgear.menu.install(menuID, commands, image="mgear_rigbits.svg")
@@ -67,20 +74,18 @@ def connect_submenu(parent_menu_id):
     mgear.menu.install("Connect Local SRT", commands, parent_menu_id)
 
 
-def gimmick_submenu(parent_menu_id):
-    """Create the gimmick joint submenu
+def facial_legacy_submenu(parent_menu_id):
+    """Create the legacy facial riggers submenu
 
     Args:
         parent_menu_id (str): Parent menu. i.e: "MayaWindow|mGear|menuItem355"
     """
     commands = (
-        ("Add Joint", str_addJnt),
-        ("-----", None),
-        ("Add Blended Joint", str_addBlendedJoint),
-        ("Add Support Joint", str_addSupportJoint),
+        ("Eye Rigger 2.1", str_eye_rigger_21, "mgear_eye_rigger.svg"),
+        ("Facial Rigger 1.0", str_facial_rigger, "mgear_facial_rigger.svg"),
     )
 
-    mgear.menu.install("Gimmick Joints", commands, parent_menu_id)
+    mgear.menu.install("Facial Legacy", commands, parent_menu_id)
 
 
 def _ctl_submenu(parent_menu_id, name, cCtl=False):
@@ -192,6 +197,12 @@ str_SDK_manager_ui = """
 from mgear.rigbits.sdk_manager import SDK_manager_ui
 SDK_manager_ui.show()
 """
+
+str_sdk_creator = """
+from mgear.rigbits import sdk_creator
+sdk_creator.show()
+"""
+
 str_space_manager = """
 from mgear.rigbits.space_manager import spaceManagerUtils
 spacemanager = spaceManagerUtils.SpaceManager()
@@ -255,30 +266,47 @@ from mgear.rigbits import facial_rigger
 facial_rigger.show()
 """
 
-# eye rigger 2.0 str commands
-
-str_eye_rigger = """
+str_eye_rigger_21 = """
 from mgear.rigbits import facial_rigger2
 facial_rigger2.eye_riggerUI.show()
 """
 
+str_facial_rigger3 = """
+from mgear.rigbits import facial_rigger3
+facial_rigger3.show()
+"""
+
+str_wire_to_skinning = """
+from mgear.rigbits import wire_to_skinning
+wire_to_skinning.show()
+"""
+
+str_evaluation_partition = """
+from mgear.rigbits import evaluation_partition
+evaluation_partition.show()
+"""
+
+str_blendshape_transfer = """
+from mgear.rigbits import blendshape_transfer
+blendshape_transfer.show()
+"""
+
+str_lattice_io = """
+from mgear.rigbits import lattice_io
+lattice_io.show()
+"""
+
+str_shrinkwrap_io = """
+from mgear.rigbits import shrinkwrap_io
+shrinkwrap_io.show()
+"""
+
+str_proximitywrap_io = """
+from mgear.rigbits import proximitywrap_io
+proximitywrap_io.show()
+"""
+
 # Gimmick joints str commands
-
-str_addJnt = """
-from mgear import rigbits
-rigbits.addJnt()
-"""
-
-str_addBlendedJoint = """
-from mgear import rigbits
-rigbits.addBlendedJoint()
-"""
-
-str_addSupportJoint = """
-from mgear import rigbits
-rigbits.addSupportJoint()
-"""
-
 
 # hotkeys str command
 

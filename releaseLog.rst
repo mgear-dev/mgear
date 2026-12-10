@@ -2,6 +2,447 @@ Release Log
 ===========
 
 
+5.4.8
+------
+**Bug Fix**
+	* Core: Blendshape: Morph connections use the deformed shape of a referenced target
+	* Core: Blendshape: Morph and blendShape front of chain order is right with a legacy tweak node
+
+
+5.4.7
+------
+**Bug Fix**
+	* Core: Blendshape: Morph and blendShape connections set to front of chain go before the skin on referenced geometry
+
+
+5.4.6
+------
+**Enhancements**
+	* Shifter: Components: New chain_spring_gravity_02, a stackable and scalable spring gravity chain with extra tweak and tweak end controls #581
+
+
+5.4.5
+------
+**Enhancements**
+	* Core: Skin IO / Rigbits: Deformer IO: Skin, lattice, shrink wrap and proximity wrap import and export support referenced geometry; referenced skin clusters and deformers are kept and listed in a warning
+
+**Bug Fix**
+	* Rigbits: Deformer IO: Deformers imported onto referenced, already deformed geometry go on the visible shape, and Replace no longer stops the import on a referenced deformer
+	* Core: Skin: Copy Skin works from a referenced mesh
+	* Core: Anim Utils: IK/FK match FK > IK works again when the foot Use Roll Ctl is off #654
+	* Shifter: Custom Step: A log with level error no longer stops the step, errors and warnings show in the build log #652
+	* Rigbits: RBF Manager: Update and Delete Pose show the values of each driven node tab #648
+	* Rigbits: RBF Manager: A driven node added to an RBF setup gets its pose inputs in the right order #643
+	* PyMaya: Parenting a node under its current parent no longer fails on Maya 2024
+
+
+5.4.4
+------
+**Enhancements**
+	* Core: Anim Utils: Mirror and flip pose key the whole pose when any of the controls is animated, also on animation layers, and the viewport says what was keyed
+	* Anim Picker: Character Selector: The options wrap and the picture hides in narrow windows, so the picker can be made much smaller
+
+**Bug Fix**
+	* Core: Anim Utils: Mirror and flip pose work again on keyed controls, a regression from 5.4.1
+	* Core: Anim Utils: Pose blends no longer key channels driven by set driven keys, and keys on animation layers update the pose at once
+	* Rigbits: Weight Driver: Export and import of weight driver nodes work again
+	* Core: Deformer: Importing mgear.core.blendshape first no longer fails with a circular import
+
+
+5.4.2
+------
+**Enhancements**
+	* Shifter: Guide Settings: Autoskin Timing runs the component autoskin in the component Finalize, after the rig finalize or after the post custom steps; the autoskin options moved to Skinning Settings
+	* Shifter: Guide Settings: The Skin Path accepts skin packs
+	* Core: UI Style: New UI style guide for tool windows, with shared colour roles and ActionBar and StatusLine widgets
+	* Shifter: Guide: Guide read and export are about 6x faster and component duplicate about 4x faster on large guides (313 component guide: export 11.2s to 1.9s)
+	* Shifter: Guide: Guide drawing on template import, duplicate and new components is about 2x faster (313 component guide: 19s to 8s)
+	* Shifter: Guide Explorer: Refreshes only when the guide changes and keeps the selected component (313 component guide: 0.9s to 0.06s)
+
+**Bug Fix**
+	* Shifter: Guide Settings: A Skin Path typed in the field is now saved, Load Path also lists .jSkin files, and a missing skin file is skipped with a warning instead of stopping the build
+	* Solvers: Spring nodes: Springs react again while dragging a control on a paused frame, a regression from 5.4.0 (Windows only)
+	* Shifter: Guide Explorer: No more flickering next to tools that create or select nodes, such as ngSkinTools paint mode, and Update Component Type, Sync Selection and blueprint colours work again
+
+
+5.4.1
+------
+**Enhancements**
+	* Rigbits: Lips Rigger 3.0: Option to turn off the joints rotating with the lip curve, also in the lips_01 component
+	* Animbits: Spring Manager: Fit Bone Radius fits a radius profile along Bone Dynamics chains, saved in presets, and branched chains no longer jump in radius and ramps between joints
+	* Shifter: Guide Import: Importing or dropping a guide with a guide element selected offers to add the template, whole or in part with a component filter, under that element with an optional snap
+	* Shifter: Custom Steps: New Add Guide Templates template that adds guide templates under guide elements at build time, for scene and serialized guide builds
+
+**Bug Fix**
+	* Animbits: Spring Manager: Bone Dynamics Target Controls now pose the chain as a chain and the pose blend keeps the bone lengths. Existing springs need a rebuild
+	* Animbits: Spring Manager: Bone Dynamics visualizer stays on the bones when a parent control moves, and Visualizer On fixes existing scenes #653 (thanks akasaki1211)
+
+
+5.4.0
+------
+**New Features**
+	* Animbits: Animbits Hub: New hotkey overlay with tween sliders (tween, blend to default, mirror or a stored pose, push/pull) and key tools (nudge keys, copy/paste world pose, temp pivot) for the selection and bookmarks
+	* Animbits: Blocking Ghosts: New tool that shows semi-transparent ghosts of the character at each keyframe of the watched controls, updating as keys change
+	* Rigbits: Lattice IO: New tool to export and import ffd lattices (.lat) with settings, membership, weights and deformer order. Replaces the standalone lattice serializer script
+	* Rigbits: Shrink Wrap IO: New tool to export and import shrinkWrap deformers (.shw) with settings, connections, membership and weights
+	* Rigbits: Proximity Wrap IO: New tool to export and import proximityWrap deformers (.pxw) with drivers, falloff ramps, membership and weights
+	* Shifter: Mirror Config: New tool that sets up the mirror pose flags of all rig controls from the rig itself, with verify, .smc import/export and an Import Mirror Config custom step template
+	* Rigbits: Eye Rigger 3.0: New eyelid rigger on a shared facial engine, with vertex loop input, any eye orientation, mirrored right side controls, .eyes config import/export and Eye Rigger 2.1 fixes (opened from the new Facial Rigger 3.0 menu)
+	* Shifter: eyelid_01: New component building the Eye Rigger 3.0 eyelid rig from an eyelid loop, with eye center and aim locators, mirrored guides and eye component connectors
+	* Rigbits: Lips Rigger 3.0: New lips rigger on the shared facial engine, with vertex loop input, automatic upper/lower lip detection, jaw follow, zipper, lip roll and .lips config import/export (Facial Rigger 3.0 window)
+	* Shifter: lips_01: New component building the Lips Rigger 3.0 rig, with mouth center and aim locators and mouth component connectors
+	* Rigbits: Brow Rigger 3.0: New brow rigger on the shared facial engine, one brow per build with a center brow hooked to the sides, squeeze, secondary controls, an optional slide surface for the skull shape and .brows config import/export (Facial Rigger 3.0 window)
+	* Shifter: brow_01: New component building the Brow Rigger 3.0 rig, with root and aim locators and center brow hooks to the side brows
+
+**Enhancements**
+	* Animbits: Spring Manager 2.0: Refactored on solver backends, with live multi-spring editing, presets v2 with thumbnails and libraries, and improved bake options
+	* Animbits: Spring Manager: Add Bone Dynamics solver (requires the boneDynamicsNode plug-in)
+	* Animbits: Spring Manager: Add collision with sphere, capsule, plane and mesh colliders, fit tools and collider presets
+	* Animbits: Spring Manager: Add Classic Gravity solver with gravity, sphere colliders and ground plane
+	* Animbits: HumanIK Mapper: Reworked to run without Maya's HumanIK window, with mapping overview, bake to layer and improved batch bake
+	* Anim Picker: SVG editor to draw and edit vector items in the picker, with path tools, booleans and layers
+	* Anim Picker: Create new vector items, convert polygons to vectors and export SVG
+	* Anim Picker: Capture a screen region as a background layer
+	* Animbits: Bookmarks: Moved from Utilbits to the Animbits menu, with a Show In Tools menu for the Animbits Hub, middle-click to key a bookmark, and the last namespace is remembered. Scripts and shelf buttons using mgear.utilbits.bookmarks need updating
+	* Core: Selection Bookmarks: Bookmark data, actions and storage moved to mgear.core.selection_bookmarks so any tool can use them
+	* Core: Anim Utils: Add blend caches, key nudging, timeline range and world matrix helpers, plus node name matching and rich tooltips
+	* Core: Skin: Skin import supports namespaces and opens a remap dialog for missing objects or joints, with .gSkinMap mapping files. Supersedes PR #223 (thanks aurorafreir), mgear4#172
+	* Core: Skin: importSkin / importSkinPack gain namespace, on_missing and mapping arguments
+	* Core: Deformer: create_proximity_wrap gains an optional wrap_mode argument. Supersedes PR #650 (thanks evilbeanz13)
+	* Core: Add deformer_io, a generic layer to save and rebuild deformers, plus deformer stack, weights and lattice helpers
+	* Core: Add screen_capture, vector_path, svg_export, shading, node_remap and config_io modules
+	* Core: Add helpers for undo, progress bar, OM2 callbacks, widgets, settings, smooth scrolling, animation bake, Time Editor, skin bind pose check and scene namespaces
+	* Core: Add settings_schema and settings_form for schema-driven tool settings, facial rig engine (core.facial), ordered edge/vertex loops, loop frame, topological autoskin and matrix constraint helpers
+	* Core: File Drop: Drop Lattice, Shrink Wrap, Proximity Wrap, Channel Wrangler, Channel Master, Anim Picker and Bookmarks files onto Maya
+	* Core: File Drop: register_drop_handler lets studio tools handle their own file types
+	* Core: Menu: Warn when a submenu item uses a callable command instead of a source string
+	* Core: Viewport Menu: Refactored on a section registry, so tools, custom steps and Shifter components (with a dagmenu.py) can add their own right-click items
+	* Core: Viewport Menu: Full Pose submenu to mirror L → R, R → L or flip the whole pose, shared in anim_utils for other tools
+	* Core: Anim Utils: Mirror and flip pose are much faster on large rigs: only changed values are written
+	* Rigbits: Proximity Wrap IO: Warn when importing off the bind pose
+	* Rigbits: Gimmick Joints: Rebuilt as a tool window with mirror, select, flip, .gst import/export and an Import Gimmick Joints Configuration custom step template, replacing the Gimmick Joints submenu #279
+	* Shifter: Build Log: Faster log window that stays responsive across repeated builds
+	* Shifter: Guide Explorer: Skip tree refreshes while a build is running
+	* Shifter: Add is_building() and build_in_progress() to detect a running build
+	* Shifter: Custom Step: Add Import Lattice, Shrink Wrap and Proximity Wrap Configuration templates
+	* Shifter: Custom Step: Add Import Facial Rigger 3.0 Configuration template
+	* Shifter: Custom Step: Pre and post step lists can be resized by dragging; shared steps use a softer moss green
+	* Shifter: Build: Rig builds are about twice as fast, mainly from faster pymaya node creation and attribute lookups
+	* Shifter: Build: Component build data is collected only when a data collector is on or a custom step reads it
+	* Shifter: Build: Warn when a slow plug-in such as bluePencil is loaded
+	* Shifter: Build: New Stop build on validation fail and Autoskin options; components can validate their guide and be skipped instead of stopping the build, and their autoskin can be turned off for the whole rig
+	* Docs: Document Animbits Hub, Blocking Ghosts, Lattice / Shrink Wrap / Proximity Wrap IO, Mirror Config, Spring Manager, HumanIK Mapper, Anim Picker SVG editor and screen capture, skin namespace support, the build log and file drop
+
+**Bug Fix**
+	* Shifter: Build: Building in mayapy no longer crashes on the build log window, a failing custom step or a component settings window
+	* Core: Skin: Fix skin pack export file names for clashing or namespaced objects
+	* Core: pymaya: Fix nodes of plug-in types loaded after the first pymaya use not being wrapped, which made Shifter components fail silently
+	* Core: Skin: Fix vertex count mismatch import in batch mode and from the Import Skin menu
+	* Core: Skin and Weights menu: Items can be added to a shelf and repeated with Repeat Last
+	* Core: callbackManager: Fix Python 3 errors when removing callbacks
+	* Core: Smart Reset: Reset in one undo step
+	* Core: Clear Baked Spring nodes: Fix IndexError on springs without pairBlend
+	* Core: Viewport Menu: Fix IK/FK switch of components sharing a blend, X-Ray toggle acting on the selection, menu failing on non-enum ref attributes, and the Update Selected Components Type label
+	* Core: Viewport Menu: Mirror/Flip all below use every selected control and no longer cancel left/right pairs
+	* Core: Viewport Menu: Fix Mirror/Flip all below acting twice on some controls in Maya 2024
+	* PyMaya: PyNode raises MayaNodeError again for missing nodes
+	* PyMaya: A missing node error is also a TypeError, as in PyMEL, so old fallbacks that catch TypeError work again
+	* Rigbits: Add Joint, Add Blended Joint and Add Support Joint work in scenes without rig_deformers_grp or jnt_org
+	* Core: File Drop: Fix paths with quotes and upper-case extensions
+	* Shifter: Build Log: Clear the log at the start of every build and keep it when reopening the window
+	* Shifter: Custom Step: Groups with many steps scroll smoothly and their last steps are reachable
+	* Shifter: Guide: Importing a guide template no longer leaves the last component selected
+	* Anim Picker: Fix Load Picker in scenes without namespaces
+	* Anim Picker: Fix SVG badge size, default opacity of new vector items and the dead "Toggle handles" entry
+	* Anim Picker: Fix the save prompt on close showing in anim mode, and pinned items reporting unsaved changes after a pan or zoom
+	* Anim Picker: Fix pasted, duplicated or undone pinned items not staying fixed to the viewport
+	* Solvers: Spring nodes no longer step twice on the same frame; Gravity node ground follows the ground_transform plane (Windows only)
+	* Animbits: Spring Manager: Fix search filter on PySide6, preset crashes and settings saving
+	* Animbits: HumanIK Mapper: Fix Sub IK bake, batch bake order and offsets, and several dialog errors
+	* Animbits: Space Recorder: Fix IndexError on longer ranges or more objects; Apply is one undo step
+
+5.3.5
+------
+**Enhancements**
+	* Anim Picker: Autosave — the Save window gains an "Enable autosave" toggle and a minutes interval; on each interval, and when closing the picker with unsaved changes, it pops the same Save dialog as a clearly labeled "Autosave reminder" so you confirm where to write (node / file), never saving in the background; the settings persist via user preferences and unsaved-change detection now compares against a reliable load / save baseline instead of the node-vs-UI mismatch that always reported changes
+	* Anim Picker: Background layers — right-click a layer for "Reveal in Folder" and "Copy Resolved Path", and hover a layer to see its resolved on-disk image path as a tooltip; all three use the same ``.pkr``-relative fallback search as image loading
+	* Core: Add a reusable ``mgear.core.utils.reveal_in_file_browser`` helper that opens the OS file browser with a given path selected, falling back to the containing folder (Windows / macOS / Linux)
+	* Docs: Anim Picker: Document portable ``.pkr`` paths via the ``ANIM_PICKER_PATH`` token, the background-image same-folder fallback and ``ANIM_PICKER_RELATIVE_IMAGES``, and the new autosave and background-layer path actions
+
+**Bug Fix**
+	* Anim Picker: SVG (vector) items now show a hover highlight like other buttons
+
+5.3.4
+------
+**Enhancements**
+	* Anim Picker: Opacity passthrough — a per-window "Passthrough" checkbox turns the transparent floating picker into a click-through HUD (masked to the item buttons and tabs; clicking a gap reaches the rig behind), with a move grip to drag it and the full window returning smoothly during pan / zoom
+	* Anim Picker: Checkbox master-toggle for item groups — tag items into a named group and a checkbox widget shows / hides the whole group at once (with optional invert), in the picker with no rig attribute needed; composes with conditional visibility
+	* Anim Picker: Editor undo/redo + focus-scoped keyboard shortcuts — a per-tab snapshot undo stack records every edit (a whole gesture is one step), with shortcuts (Ctrl+Z / Ctrl+Shift+Z, Ctrl+C/V/X, Ctrl+D, Ctrl+Shift+D, Delete, Ctrl+A, arrows, F, Esc) that fire only while the picker has focus
+	* Anim Picker: Expand / contract spacing tools — four Align-section buttons spread the selection apart or pull it closer, horizontally or vertically, a step per click about its center
+	* Anim Picker: Richer shape library with drag-to-create — 16 new templates (gear, face, hand, foot, arrows, heart, ring, eye, lock, ...) across Polygons / SVG tabs; click a tile to apply, drag to create on the canvas, or right-click to create one shaped item per selected control
+	* Anim Picker: High-DPI text + handle scaling — on-canvas labels and edit-mode handles scale on a high-DPI display (150 / 200%) via ``pyqt.dpi_scale``; a no-op at 100%, and the authored text size stays display-independent
+	* Anim Picker: Vector shapes from SVG — a picker item can be a real curved vector shape (filled or stroked); drag an ``.svg`` onto the canvas or use "Import SVG...", with graceful partial import (unsupported elements are discarded and reported); the parser ships as a reusable Qt/Maya-free ``mgear.core.svg_import``
+	* Anim Picker: Conditional item visibility — show an item only when a Maya channel passes a comparison or the view zoom is within a range (set in the Visibility panel, with "Capture current" zoom); re-evaluated on selection / zoom / mouse-over, never per frame; edit mode shows all and a bad condition fails open
+	* Anim Picker: Interactive widgets + trace from selection — an item can be a checkbox, 1D slider, or 2D slider bound to a Maya attribute and/or a script (drag a tile from the tool strip to create), and a Trace command (Front / Side / Top) builds one silhouette button per selected control, colored from it; also adds text alignment, backdrop containers (a titled panel that moves its contents together), and align / distribute tools
+	* Anim Picker: Tab reorder + multi-tab view — drag tabs to reorder in edit mode, and a View selector (Tabbed / Grid / Rows / Columns) shows one tab or every tab's picker at once (each cell live); the mode and column count persist via user settings, not the ``.pkr``
+	* Anim Picker: Pinned / overlay HUD buttons — pin an item to the viewport at a 3x3 anchor plus a pixel offset so it keeps a fixed screen position and size through pan / zoom, and is excluded from the pan / zoom extent
+	* Anim Picker: Mirror relationships + color palette + shape library — link two items as a persistent, realtime-mirrored pair about a symmetry axis (pink dotted outline); a bottom left / center / right color palette colors the selection and mirrors the opposite side to its partner; a shape library applies premade shapes and saves custom ones
+	* Core: Add a reusable ``PythonCodeEditor`` widget (``mgear.core.pycodeeditor``) — line-number gutter, current-line highlight, Python syntax highlighting, configurable monospace font and indentation, show-whitespace, and smart Tab / auto-indent; preferences persist via QSettings
+	* Anim Picker: The custom script / menu editor now uses ``PythonCodeEditor`` with a File / Edit / View menu bar
+	* Anim Picker: On-canvas item manipulators + inline multi-edit panel — a left tool strip toggles Select / Transform tools (scale and rotate handles on the selection), and a docked panel edits the whole selection at once (Transform / Appearance / Shape / Controls / Action, with fields that differ across the selection shown as "mixed")
+	* Anim Picker: Re-enable dockable mode — an "Anim Picker (Dockable)" menu entry launches the picker as a Maya workspaceControl with a stable object name for clean re-open; the floating window stays the default
+	* Anim Picker: On-canvas background-layer manipulators — in edit mode, select background image layers on the canvas (click / shift / marquee) and drag-move or handle-scale them
+	* Anim Picker: Composite / flexible tab backgrounds — a tab background is an ordered list of positioned, sized image layers drawn back-to-front (managed from "Background layers..."); the canvas spans backgrounds and buttons so pan / zoom reach all content, removing the former 6000 size cap #108
+	* Anim Picker: Modernize the module (Phase 1) — Python-3 idioms, ``mgear.log`` logging, Maya API 2.0 selection, decomposed modules, and dead-code cleanup; internal version bumped to 2.0.0
+	* Anim Picker: Store picker data on the PICKER_DATAS node as clean JSON instead of an ``eval()``'d Python literal, removing arbitrary code execution on load. **BREAKING**: pickers stored only in a scene node with no external ``.pkr`` file must be re-exported
+
+**Bug Fix**
+	* Anim Picker: Show the vector "SVG" hover badge only in edit mode, so hovering a vector item in animation mode no longer flashes it
+	* Anim Picker: The selection / hover item border is now a cosmetic constant-screen-width outline, so it stays readable when the canvas is zoomed far out
+	* Anim Picker: Fix editor undo not clearing an added optional property (group / visibility / SVG / pin / widget / backdrop / text / controls / menus / mirror) — the undo restore now resets keys absent from the snapshot
+	* Anim Picker: Vector (SVG) items no longer show dead polygon handles ("Toggle handles" is a no-op for them); also removed the redundant right-click Options entry
+	* Anim Picker: Fix the shape library's "Save current shape" staying disabled with an item selected — it now reads the live selection when clicked
+	* Anim Picker: Fix the backdrop title and SVG badge being clipped on high-DPI displays — both size their font from the container height (DPI-independent), the title elides, and the badge pill grows to its text
+	* Anim Picker: Fix slider / 2D-slider knob leaving a ghost after a drag — the widget's bounding rect now includes the knob radius so the old position is repainted
+	* Anim Picker: Fix "Picker shape from curve not working" #598 — remove the JSON-to-Python-literal replace hack that corrupted control names containing "true", and guard shape-less transforms
+	* Anim Picker: Fix latent bugs in ``picker_node`` / ``maya_handlers`` — a ``.format()`` typo, a ``setAttr`` that never hid the data node, an assertion that never fired on referenced nodes, and an always-false dict type check
+
+5.3.3
+------
+**Enhancements**
+	* Core: Curve: Add public shape-copy helpers create_curve_shape_under, copy_curve_display_attrs, and CURVE_DISPLAY_ATTRS for geometry-level NurbsCurve copy via OpenMaya
+	* Core: Logging: mgear.log() handler exceptions now surface to stderr instead of being silently swallowed; remaining handlers still receive the message
+	* Solvers: Build: Add Maya 2022 support to Windows build script
+
+**Bug Fix**
+	* Shifter: Fix extract controls performance regression — slow on top-level controls with many descendants; now uses parentOnly duplicate + OpenMaya MFnNurbsCurve.create for constant-time-per-control extraction, while preserving the prior fix's safety guarantees (no child leaking, no mesh/locator shapes, ghost-control independence) and propagating display attributes to the buffer
+	* Shifter: Build Log: Fix custom step messages disappearing from the build log on the second and subsequent builds when the window was kept open; the window now reuses the live instance across builds (preserves filter buttons, font size, and search text), display hooks always bind to the live handler, and log content clears at the start of each new build
+	* SimpleRig: Convert to Shifter Rig now disconnects driven matrix chains (mgear_mulMatrix + decomposeMatrix) before deleting the simple-rig root, preventing orphaned utility nodes with broken driver inputs in the converted scene
+
+5.3.2
+------
+**Enhancements**
+	* Core: Skin: Add soft selection support to Copy Skin Partial — falloff vertices are blended proportional to Maya's rich-selection falloff instead of producing a hard seam at the selection boundary
+	* Rigbits: Evaluation Partition: Store short names in .evp configs (v2.0) for portability across scenes, namespaces and rig reorganizations, with explicit ambiguity errors and backwards-compatible v1.0 loading
+	* SimpleRig: Auto-skin walks the subtree under each driven, binding every mesh / NURBS descendant to the correct joint and respecting nested controls via a claim-set, so controls attached to plain transforms no longer skip their geometry
+	* Utilbits: Bookmarks: Store short names with namespace (v2.0), per-bookmark "Use Selected Object's Namespace" toggle to drive one bookmark across multiple rig instances, ambiguity detection, backwards-compatible v1.0 loading
+	* Utilbits: Random Colors: Remember original shading-group assignments for restoration, add Toggle and Remove operations, Apply-to-all (mesh + NURBS) option with NURBS surface support
+	* Docs: Rigbits: Add Evaluation Partition scripting examples (execute_from_file, execute_full_pipeline, per-step usage)
+	* Docs: SimpleRig: Add user documentation
+
+**Bug Fix**
+	* Anim Picker: Fix rendering with PySide6 / Linux #609, remove dead __USE_OPENGL__ code path #580
+	* SimpleRig: Fix KeyError in Convert to Shifter Rig when the control hierarchy has sibling branches of unequal depth (parent could be processed after child)
+	* Utilbits: Matcap Viewer: Fix shader restore and selection handling — skip intermediate shapes, match SG members via both short and full DAG paths for face-based restores, abort "Apply to Selected" on empty selection, and clear residual matcap_SG before restore
+
+5.3.1
+------
+**Enhancements**
+	* Rigbits: Proxy Slicer: Optimized with OpenMaya2 batch weight queries (5-10x faster), multi-selection support, proper transform lock handling, and deformer stack compatibility
+	* Shifter: Add progress bar during guide template export with per-component progress updates
+	* Shifter: Fix extract controls to prevent child object leaking and handle instanced/shared shapes (ghost controls)
+	* Utilbits: Matcap Viewer: Persist apply mode setting and fix toggle to track applied meshes correctly
+
+**Bug Fix**
+	* Maya 2027: mGearWeightDriver.mll fails to load with Error 127 Fixes #629
+
+5.3.0
+------
+**New Features**
+	* Core: Skin: Add localize_skin_clusters for floating-point precision fix when rigs are far from world origin
+	* Rigbits: Blendshape Setup Transfer: New tool for transferring blendshapes from multiple sources into a single target node with combo network rebuild, zero-delta cleanup, and .bst config support
+	* Rigbits: Evaluation Partition: New tool to split a mesh into polygon group partitions to optimize parallel evaluation #616
+	* Rigbits: SDK Creator: New tool for creating Set Driven Key setups from timeline poses with mirror support, .sdkc config export/import, and scripting API
+	* Shifter: Build Log Window: New Qt-based build log with color-coded output, severity filtering, search, font size control, log export and comparison, live progress during build, and right-click to open source files
+	* Shifter: Guide Template Manager: New browsable template manager with custom source folders, thumbnails, metadata, search, import/import-add/import-partial with component selection, drag-and-drop to viewport, and .sgtInfo sidecars
+	* Utilbits: Bookmarks: New selection and isolate bookmarks tool
+	* Utilbits: Matcap Viewer: New viewport matcap material preview tool
+
+**Enhancements**
+	* Core: Attribute: Add float2/float3 compound attribute support and str node input #628
+	* Core: Blendshape: Add transfer_blendshapes and combo utilities to core for reuse across tools
+	* Core: Node: Add createPlusMinusAverage3D and createBlendWeightedNode for utility node creation
+	* Maya 2027 support: Updated solvers, C++ acceleration modules, and .mod files for Maya 2027 (Python 3.13)
+	* Rigbits: Wire to Skinning: Add custom wire processing order with drag reorder, preserved across config export/import #611
+	* Shifter: Capture component build errors (AttributeError, etc.) in build log window
+	* Shifter: Data-Centric Folder Creator: Refactored UI with unified workflow, live folder preview tree, space-to-comma input normalization, .dcf config export/import, drag-and-drop config loading, SettingsMixin persistence, HDPI scaling, and input validation
+	* Shifter: Fix progress bar not updating during drag-and-drop guide import
+
+**Bug Fix**
+	* Core: Anim Utils: Fix IK/FK match for 3jnt leg and roll control #626
+	* Core: Attribute: Fix docstrings to use Google-style conventions
+	* Core: Fix invalid escape sequences in string.py docstrings causing SyntaxWarning in Python 3.12+
+	* Core: Remove six.py (Python 2/3 compat layer) and replace imp module with importlib for Python 3.12+/Maya 2027 compatibility
+	* Core: UPV Visualizer: Fix node naming using full DAG paths causing invalid character warnings
+	* Core: UPV Visualizer: Replace Maya 2024.2+ nodes with backwards-compatible equivalents for Maya 2022+ Closes #617
+	* Maya 2022/2023 backwards compatibility: Replaced Maya 2024.2+ only nodes (length, max, normalize, crossProduct) with universal equivalents (distanceBetween, condition chains, vectorProduct)
+	* Rigbits: Replace Shape: Fix connection direction when replacing control shapes #627
+	* Shifter: Blueprints: Fix build from serialized guide and squash and stretch sampling fix #621
+	* Shifter: Build Log: Fix recursion when display hooks installed twice
+	* Shifter: Component: Fix chain_whip_01
+	* Shifter: Data-Centric Folder Creator: Fix same-name folder bug
+	* Shifter: Fix native Qt signal collision (toggled, dataChanged) in custom step widgets causing TypeError in PySide2
+	* Shifter: Force refresh on the referenceGroups when UI is open
+	* Shifter: Guide Explorer: Fix Python 3.9 type hint (list[str]) compatibility for Maya 2022
+	* Shifter: Guide Export: Fix metadata not refreshing on .sgt export and speed up export
+	* Shifter: Guide Visualizer: Fix export storing full DAG paths and use .gvc extension
+	* Shifter: Lite_chain_01: When Neutral Pose is not active, the build is not correct. This issue was introduced with the mirror option added in the last update Fixes #619
+
+5.2.5
+------
+**Enhancements**
+	* Shifter: Auto Fit Guide: Added C++ acceleration, progress bar, skip orientation option, reference mesh support, and UI improvements #620
+
+5.2.4
+------
+**Enhancements**
+	* Core: Fix deformer is_deformer to support PyNode
+	* Core: Skin: importSkin now returns a list of objects that used volume based import skin #615
+
+5.2.3
+------
+**New Features**
+	* Rigbits: Wire to Skinning: New tool for converting wire deformers to skin clusters with UI, configuration export/import, drag-and-drop support #611
+	* Core: Skin: Add function to copy partial skin to selected vertex #614
+	* Core: Skin: Add support for volume skin weights import #615
+
+**Bug Fix**
+	* Chain_01: Fix IK FK match #610
+	* Shifter: Fix undo
+
+5.2.2
+------
+**Enhancements**
+	* Core: Added create_proximity_wrap function in core.deformer module
+	* Shifter: Custom Step Error: Update UI and improved feedback #601
+
+5.2.1
+------
+**Enhancements**
+	* Shifter: Spring_Gravity_01: General improvements and mirror behavior #581
+	* Shifter: chain_spring_01: Add mirror behavior #607
+	* Shifter: EPIC leg and arm 02: Add option to configure swing and twist of the first joint (arm/Thigh) #570
+	* Shifter: UPV Visualization for Arm/Leg Guides polish implementation #567
+	* Shifter: Initial refactor to change the settingsUI from QtDesigner to human editable, also now it can be subclassed for component variants
+	* Shifter: Add cancel build mechanism pressing ESC #606
+	* Shifter: Update message when component is not found and raise import error
+	* Shifter: Adding position and point connector to shifter components. Implemented on control_01
+	* Shifter: Guide settings UPDATE MRO #603
+	* Rigbits: Eye Rigger: Add option driven offset layers for automation #579
+	* Rigbits: Eye Rigger: Add option to control vertical offset when simplified #579
+	* Rigbits: CreateGhostCtl: Ensure visibility attr is also connected on shapes
+	* Core: Update pickwalk to work on Shifter Guides
+	* Core: Fix pickwalk to support joints and other type of objects
+
+**Bug Fix**
+	* Shifter: control_01 "orientation" connector broken. Fixed by using parentConstraint with skipTranslate #578
+	* Shifter: 3jnt leg flip on mGear 5.1 #577
+	* Shifter: EPIC_arm_01: Fix arm joint position offset when moving FK0_ctl control
+	* Shifter: EPIC_spine_02: Wrong joint orientation when spine is placed horizontal with IK World align setting activated #605
+	* Compatibility fixes for Python and PySide versions
+
+5.2.0
+------
+**New Features**
+	* Shifter: Blueprint Guide: New feature for defining standardized rig settings shared across multiple characters with per-section and per-component local override support. Includes Guide Explorer color coding for blueprint status visualization.
+	* Shifter: Custom Steps UI 2.0: Complete overhaul with drag and drop support, collapsible sections, custom step groups, config IO to JSON, multi-selection support, and improved visual styling #113
+	* Shifter: Custom Step Templates: Template selection dialog when creating new custom steps with pre-built templates for common tasks (Import Skin Pack, Import Guide Visualizer Config, Import RBF Config, Import SDK Config, Import Eye Rigger Config, Import Channel Master Config, Import Anim Picker)
+	* Shifter: Guide Explorer: New interface for exploring guides #592
+	* Shifter: Guide Tools: Initial implementation #588
+	* Utilbits: xPlorer: New tool with multi-selection, visibility toggle, attribute editor, search functionality, and arrow navigation #602
+	* Rigbits: Eye Rigger 2.1: Simplified options and miscellaneous improvements #579
+	* Rigbits: SDK Manager: Independent channel selection for Translate/Rotate/Scale with individual X, Y, Z axis checkboxes #604
+	* Mocap Tools: HumanIK Mapper: Batch Bake to Timeline button #590
+
+**Enhancements**
+	* Core: Icon: Adding Gear and mGear logo curve icons, update control_01 components
+	* Core: Utils: Added undo off decorator for performance optimization
+	* Shifter: Build speed optimization
+	* Shifter: Guide traversal support in core dag and component guide #584
+	* Shifter: Improving custom steps implementation and new method to run Sub-custom_Steps #601
+	* Shifter: Adding Duplicate Symmetry Status flag for postDraw method logic
+	* Shifter: Component creation and rename methods wrapped with single-undo decorator #589
+	* Shifter: Update Shifter templates menu with better description for UE templates
+	* Shifter: Update mannequin templates to use only EPIC components #58
+	* Shifter: lite_chain_01: Adding mirror behavior
+	* Channel Master: Update UI logic for slider sync behaviour #539 #593
+	* RBF Manager: Added option to use custom names on RBF setups #595
+	* RBF Manager: Better naming checker and logic when custom name is cancelled #595
+	* SDK Manager: Misc fixes and UI updates #587
+	* SDK Manager: Converted .ui file to pure Python for easier maintenance #604
+	* SDK Manager: Removed driver restriction - any transform can now be used as driver #604
+	* SDK Manager: Added documentation #604
+	* Rigbits: Added comprehensive user documentation for all tools #604
+	* Animbits: Added user documentation for Cache Manager, HumanIK Mapper, Space Recorder, Spring Manager #604
+	* PyMaya: node.addAttr return attr correctly
+	* PyMaya: Attr: added getRange() method
+	* PyMaya: Node: refactor sets members method to support Pymel like flatten flag query
+	* Core: Applyop: create_proximity_constraint now returns pyNode not string
+	* Utilbits: Update menu and adding random colors tool #602
+	* Allow underscores in rig_name property #558
+	* Quick function for setting and updating mGear component types #559
+
+**Bug Fix**
+	* Core: upv_visualizer: replace floatMath by multiplyDivide (floatMath node from lookDev toolkit not always loaded) #567
+	* Rigbits: Fix alignToPointsLoop
+	* Rigbits: Lip rigger autoSkin not working #533 #562
+	* Rigbits: Fix create_proximity_tweak
+	* Rigbits: Eye Rigger 2.1: add kwargs for old version config compatibility #579
+	* Shifter: Fix "Show Settings After Create New Component" checkbox being ignored in PySide6 #583
+	* Shifter: Fix broken error handling when opening Guide Manager #569
+	* Shifter: custom_step.py: fix dup method
+	* Shifter: Skeletal and Geometry root validation added #573
+	* SDK Manager: Fix issue with unitConversion nodes #587
+	* SDK Manager: Fix driver_attr_drop_down #587
+	* SDK Manager: sdk_io fix copySDKsNode #587
+	* PyMaya: Fix node.py listAttr
+	* RBF Manager: When driver is used to drive several setups, multiple poses added creating decomposition error on the solver #595
+	* Core: PickWalk: fix pickwalk up and down for non controls
+	* Ghost Slider Function erroring out (PyMaya compatibility) #513
+	* Knee Auto Thickness: Changes rotate order value on readerB to improve stability #529 #564
+	* Fix an error when generating diamond icon with pos offset #561
+	* SimpleRig: Fix issue with relatives reversed order at generation time
+	* Fix type hints #586
+	* FIX: adding stateChanged connection to import skin checkbox in guide settings #440
+
+**Solvers**
+	* Fix memory leak in rollSplineKine: replace dynamic MQuaternion array with local vars #572
+
+**ueGear**
+	* UE 5.6 - Metahuman DDC export has new joint naming #536 #568
+	* Remote Control ObjectPath defaults to 5.5+
+	* Fix update camera "FBX export" error
+
+5.1.0
+------
+**Enhancements**
+	* Core: Anim_utils: allow ParentSpaceTransfer to be executed outside anim_picker #552
+	* Rigbits: RBF Manager v2.0: new solver and misc updates #429 #514
+	* Shifter: EPIC_control_01: add backwards_ref_jnt setting #523
+	* Shifter: Improve IK/FK matching in arms and leg to support arbitrary length for FK sections and match with IK configuration #501
+
+
+**Bug Fix**
+	* Core: Right click dag menu fails to populate in all controls types #526
+	* Core: SKIN IO: Rounding issue with 10+ influences #538
+	* Rigbits: RBF Manager not working correctly with new weightDriver kernel. #514
+	* Shifter: Behavior on EPIC_spine_02 : controls are rotating in wrong axis when moving IK #510
+	* Shifter: Color settings aren’t working #511
+	* Shifter: Core: CustomPickwalk faling if not controls #524
+	* Shifter: EPIC_spine_02 : (UI bug) slider "Lock Orient Chest" and spin box aren't synced #516
+	* Shifter: Orientation control and joints issue with chain_02 #509
+	* Shifter: Rig not deleted when using confirmPop=False in delete_rig_keep_joints() #527
+	* Shifter: The "Draw Component" in the right-click menu of the Shifter Guide Manager was incorrect when no component was selected. #528
+
+
+**Deprecated**
+	* IMPORTANT: Dropping support for Maya 2020 and older Maya versions.
+	* IMPORTANT: Remove original weightDriver from SHAPES, been replaced by the mgearWeightDriver fork version. We can still use it on the weight driver but we need to install it separately
+
+**ueGear 1.0.4**
+	* Fixed remote control issue for UE 5.4+
+	* Improved Control Rig build times
+
 5.0.7
 ------
 **Enhancements**

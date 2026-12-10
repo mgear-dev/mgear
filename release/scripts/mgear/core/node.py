@@ -1,12 +1,31 @@
 """Functions to create and connect nodes."""
 
 
+from maya import cmds
+
 import mgear.pymaya as pm
 from mgear.pymaya import versions
 import mgear.pymaya.datatypes as datatypes
 from mgear.core import attribute
 
-from .six import PY2, string_types
+PY2 = False
+string_types = str
+
+# Type tuple for faster isinstance checks (used frequently in node creation)
+_CONNECTABLE_TYPES = None
+
+
+def _is_connectable(value):
+    """Check if value is a connectable attribute (string or pm.Attribute).
+
+    This is used frequently in node creation functions to determine
+    whether to connect or set a value.
+    """
+    global _CONNECTABLE_TYPES
+    if _CONNECTABLE_TYPES is None:
+        _CONNECTABLE_TYPES = (string_types, pm.Attribute)
+    return isinstance(value, _CONNECTABLE_TYPES)
+
 
 #############################################
 # CREATE SIMPLE NODES
@@ -219,6 +238,42 @@ def createBlendNode(inputA, inputB, blender=0.5):
     return node
 
 
+def createBlendWeightedNode(inputs=None, output=None, name=None):
+    """Create a blendWeighted node and optionally connect inputs/output.
+
+    Args:
+        inputs (list, optional): List of source plugs (str or
+            PyNode attributes) to connect to sequential
+            ``input[N]`` slots.
+        output (str, optional): Destination plug to connect
+            the ``output`` attribute to.
+        name (str, optional): Node name. Auto-generated if
+            omitted.
+
+    Returns:
+        PyNode: The blendWeighted node.
+    """
+    kwargs = {}
+    if name:
+        kwargs["name"] = name
+    node = pm.createNode("blendWeighted", **kwargs)
+
+    if inputs:
+        for i, src in enumerate(inputs):
+            dest = "{}.input[{}]".format(node.name(), i)
+            if isinstance(src, (str, pm.Attribute)):
+                pm.connectAttr(src, dest, force=True)
+            else:
+                pm.setAttr(dest, src)
+
+    if output:
+        pm.connectAttr(
+            node.attr("output"), output, force=True
+        )
+
+    return node
+
+
 def createPairBlend(
     inputA=None,
     inputB=None,
@@ -403,6 +458,27 @@ def createAddDL():
     return node
 
 
+def get_mult_dl_type():
+    """Get the multiply double linear node type of this Maya version.
+
+    Returns:
+        str: "multDL" since Maya 2026, else "multDoubleLinear".
+    """
+    # Maya 2026 changed and removed some node names
+    if pm.versions.current() >= 20260000:
+        return "multDL"
+    return "multDoubleLinear"
+
+
+def createMulDL():
+    """Create a multDoubleLinear node, named multDL since Maya 2026.
+
+    Returns:
+        pyNode: the newly created node.
+    """
+    return pm.createNode(get_mult_dl_type())
+
+
 # TODO: update using plusMinusAverage node
 def createAddNode(inputA, inputB):
     """Create and connect a addition node.
@@ -540,7 +616,7 @@ def createMulDivNode(inputA, inputB, operation=1, output=None):
 
     """
     node = pm.createNode("multiplyDivide")
-    pm.setAttr(node + ".operation", operation)
+    pm.setAttr(f"{node}.operation", operation)
 
     if not isinstance(inputA, list):
         inputA = [inputA]
@@ -549,29 +625,29 @@ def createMulDivNode(inputA, inputB, operation=1, output=None):
         inputB = [inputB]
 
     for item, s in zip(inputA, "XYZ"):
-        if isinstance(item, string_types) or isinstance(item, pm.Attribute):
+        if _is_connectable(item):
             try:
-                pm.connectAttr(item, node + ".input1" + s, f=True)
+                pm.connectAttr(item, f"{node}.input1{s}", f=True)
             except (UnicodeEncodeError, RuntimeError):
                 # Maya in Japanese have an issue with unicodeEndoce
                 # UnicodeEncodeError is a workaround
-                pm.connectAttr(item, node + ".input1", f=True)
+                pm.connectAttr(item, f"{node}.input1", f=True)
                 break
 
         else:
-            pm.setAttr(node + ".input1" + s, item)
+            pm.setAttr(f"{node}.input1{s}", item)
 
     for item, s in zip(inputB, "XYZ"):
-        if isinstance(item, string_types) or isinstance(item, pm.Attribute):
+        if _is_connectable(item):
             try:
-                pm.connectAttr(item, node + ".input2" + s, f=True)
+                pm.connectAttr(item, f"{node}.input2{s}", f=True)
             except (UnicodeEncodeError, RuntimeError):
                 # Maya in Japanese have an issue with unicodeEndoce
                 # UnicodeEncodeError is a workaround
-                pm.connectAttr(item, node + ".input2", f=True)
+                pm.connectAttr(item, f"{node}.input2", f=True)
                 break
         else:
-            pm.setAttr(node + ".input2" + s, item)
+            pm.setAttr(f"{node}.input2{s}", item)
 
     if output:
         if not isinstance(output, list):
@@ -611,26 +687,20 @@ def createClampNode(input, in_min, in_max):
 
     for in_item, min_item, max_item, s in zip(input, in_min, in_max, "RGB"):
 
-        if isinstance(in_item, string_types) or isinstance(
-            in_item, pm.Attribute
-        ):
-            pm.connectAttr(in_item, node + ".input" + s)
+        if _is_connectable(in_item):
+            pm.connectAttr(in_item, f"{node}.input{s}")
         else:
-            pm.setAttr(node + ".input" + s, in_item)
+            pm.setAttr(f"{node}.input{s}", in_item)
 
-        if isinstance(min_item, string_types) or isinstance(
-            min_item, pm.Attribute
-        ):
-            pm.connectAttr(min_item, node + ".min" + s)
+        if _is_connectable(min_item):
+            pm.connectAttr(min_item, f"{node}.min{s}")
         else:
-            pm.setAttr(node + ".min" + s, min_item)
+            pm.setAttr(f"{node}.min{s}", min_item)
 
-        if isinstance(max_item, string_types) or isinstance(
-            max_item, pm.Attribute
-        ):
-            pm.connectAttr(max_item, node + ".max" + s)
+        if _is_connectable(max_item):
+            pm.connectAttr(max_item, f"{node}.max{s}")
         else:
-            pm.setAttr(node + ".max" + s, max_item)
+            pm.setAttr(f"{node}.max{s}", max_item)
 
     return node
 
@@ -655,12 +725,50 @@ def createPlusMinusAverage1D(input, operation=1, output=None):
 
     for i, x in enumerate(input):
         try:
-            pm.connectAttr(x, node + ".input1D[%s]" % str(i))
+            pm.connectAttr(x, f"{node}.input1D[{i}]")
         except RuntimeError:
-            pm.setAttr(node + ".input1D[%s]" % str(i), x)
+            pm.setAttr(f"{node}.input1D[{i}]", x)
 
     if output:
-        pm.connectAttr(node + ".output1D", output)
+        pm.connectAttr(f"{node}.output1D", output)
+
+    return node
+
+
+def createPlusMinusAverage3D(input, operation=1, output=None):
+    """Create a plusMinusAverage node with 3D inputs.
+
+    Args:
+        input (attr or list): The input 3D attributes. Each element
+            is connected to input3D[i].
+        operation (int): Node operation. 0=None, 1=sum, 2=subtract,
+            3=average.
+        output (attr): The attribute to connect output3D to.
+
+    Returns:
+        pyNode: the newly created node.
+    """
+    if not isinstance(input, list):
+        input = [input]
+
+    node = pm.createNode("plusMinusAverage")
+    node.attr("operation").set(operation)
+
+    for i, x in enumerate(input):
+        try:
+            pm.connectAttr(x, f"{node}.input3D[{i}]")
+        except RuntimeError:
+            if isinstance(x, (list, tuple)) and len(x) == 3:
+                pm.setAttr(
+                    f"{node}.input3D[{i}]", *x, type="double3"
+                )
+            else:
+                pm.setAttr(
+                    f"{node}.input3D[{i}]", x, x, x, type="double3"
+                )
+
+    if output:
+        pm.connectAttr(f"{node}.output3D", output)
 
     return node
 
@@ -790,33 +898,32 @@ def createDivNodeMulti(name, inputs1=[], inputs2=[]):
 
     Arguments:
         name (str): The name for the new node.
-        inputs1 (list of attr): The list of attributes
-        inputs2 (list of attr): The list of attributes
+        inputs1 (list of attr): The list of attributes to divide (numerators)
+        inputs2 (list of attr): The list of attributes to divide by (denominators)
 
     Returns:
         list: The output attributes list.
 
     """
-    for i, input in enumerate(pm.inputs[1:]):
-        real_name = name + "_" + str(i)
+    outputs = [inputs1[0]]
+    for i, input in enumerate(inputs2[1:]):
+        real_name = f"{name}_{i}"
         node_name = pm.createNode("multiplyDivide", n=real_name)
-        pm.setAttr(node_name + ".operation", 2)
+        pm.setAttr(f"{node_name}.operation", 2)
 
-        if isinstance(pm.outputs[-1], string_types) or isinstance(
-            pm.outputs[-1], pm.Attribute
-        ):
-            pm.connectAttr(pm.outputs[-1], node_name + ".input1X", f=True)
+        if isinstance(outputs[-1], (string_types, pm.Attribute)):
+            pm.connectAttr(outputs[-1], f"{node_name}.input1X", f=True)
         else:
-            pm.setAttr(node_name + ".input1X", pm.outputs[-1])
+            pm.setAttr(f"{node_name}.input1X", outputs[-1])
 
-        if isinstance(input, string_types) or isinstance(input, pm.Attribute):
-            pm.connectAttr(input, node_name + ".input2X", f=True)
+        if isinstance(input, (string_types, pm.Attribute)):
+            pm.connectAttr(input, f"{node_name}.input2X", f=True)
         else:
-            pm.setAttr(node_name + ".input2X", input)
+            pm.setAttr(f"{node_name}.input2X", input)
 
-        pm.outputs.append(node_name + ".output")
+        outputs.append(f"{node_name}.output")
 
-    return pm.outputs
+    return outputs
 
 
 def createClampNodeMulti(name, inputs=[], in_min=[], in_max=[]):
@@ -922,3 +1029,80 @@ def controller_tag_connect(ctt, tagParent):
         ni = attribute.get_next_available_index(tpTagNode.children)
         pm.disconnectAttr(ctt.parent)
         pm.connectAttr(ctt.parent, tpTagNode.attr("children[%s]" % str(ni)))
+
+
+def set_hide_on_playback(nodes, enabled=True):
+    """Hide DAG nodes in the viewport while the timeline plays.
+
+    Sets the native ``hideOnPlayback`` attribute. Only on Maya versions
+    without that attribute is the node tagged as a controller (which
+    exposes it), so no controller tag is created on current versions.
+
+    Args:
+        nodes (list): DAG node names.
+        enabled (bool, optional): True to hide on playback.
+    """
+    for node in nodes:
+        if not cmds.attributeQuery("hideOnPlayback", node=node, exists=True):
+            if not cmds.controller(node, query=True):
+                cmds.controller(node)
+            if not cmds.attributeQuery(
+                "hideOnPlayback", node=node, exists=True
+            ):
+                continue
+        cmds.setAttr(node + ".hideOnPlayback", enabled)
+
+
+def create_dag_node(node_type, name, parent=None):
+    """Create a DAG node with maya.cmds and return its long name.
+
+    Args:
+        node_type (str): Node type, e.g. ``"transform"`` or ``"joint"``.
+        name (str): Node name.
+        parent (str, optional): Parent node.
+
+    Returns:
+        str: The long name of the created node.
+    """
+    kwargs = {"parent": parent} if parent else {}
+    return cmds.ls(cmds.createNode(node_type, name=name, **kwargs), long=True)[0]
+
+
+def is_referenced(node):
+    """Check if a node comes from a file reference.
+
+    Referenced nodes can't be deleted or renamed, and their edits are
+    saved as reference edits.
+
+    Args:
+        node (str): Node name.
+
+    Returns:
+        bool: True if the node is referenced.
+    """
+    return cmds.referenceQuery(node, isNodeReferenced=True)
+
+
+def get_visible_shape(node):
+    """Get the visible (non-intermediate) shape of a node.
+
+    A deformed mesh keeps its original shape hidden as an intermediate
+    object. On referenced geometry the hidden shape is the first child of
+    the transform and the visible one is ``<name>ShapeDeformed``, so the
+    first shape is not always the one to query or deform.
+
+    Args:
+        node (str or PyNode): A transform, or one of its shapes. A hidden
+            shape resolves to the visible shape under the same transform.
+
+    Returns:
+        str: The full path of the first visible shape, or None if there is
+            none.
+    """
+    node = str(node)
+    if cmds.objectType(node, isAType="shape"):
+        if not cmds.getAttr(node + ".intermediateObject"):
+            return cmds.ls(node, long=True)[0]
+        node = cmds.listRelatives(node, parent=True, fullPath=True)[0]
+    shapes = cmds.listRelatives(node, shapes=True, noIntermediate=True, fullPath=True)
+    return shapes[0] if shapes else None

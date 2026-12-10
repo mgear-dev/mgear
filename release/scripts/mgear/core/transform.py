@@ -1083,45 +1083,6 @@ def rotate_180(axis="Y", rotation_order="XYZ", objects=None):
 
 
 # Wolrd Transform Functions: Transform data IO with pivot offset
-
-def apply_world_scale(obj, world_scale):
-    """Apply world scale to an object.
-    Previously when using cmds.xform(obj, ws=True, s=transform_data["scale"])
-    the scale was interpred as local value and didn't work with negative values
-
-    Args:
-        obj (str): Name of the object.
-        world_scale (list of float): Desired world scale [sx, sy, sz].
-    """
-    # Get parent
-    parent = cmds.listRelatives(obj, parent=True, fullPath=True)
-
-    if parent:
-        # Get parent world scale
-        parent_world_scale = cmds.xform(parent[0], q=True, ws=True, s=True)
-
-        # Compute local scale: desired world scale / parent world scale
-        local_scale = [
-            world_scale[i] / parent_world_scale[i]
-            if abs(parent_world_scale[i]) > 1e-10 else 0.0
-            for i in range(3)
-        ]
-    else:
-        # No parent, local scale = world scale
-        local_scale = world_scale
-
-    # Set local scale
-    # Check each scale axis before setting
-    for i, axis in enumerate(["X", "Y", "Z"]):
-        attr = "{}.scale{}".format(obj, axis)
-        # Skip if locked or connected
-        if cmds.getAttr(attr, lock=True):
-            continue
-        if cmds.connectionInfo(attr, isDestination=True):
-            continue
-        cmds.setAttr(attr, local_scale[i])
-
-
 def apply_pivot_offset_to_translation(obj):
     """Add the local rotate pivot to the object's current translation.
 
@@ -1146,20 +1107,23 @@ def apply_pivot_offset_to_translation(obj):
     new_translation = [t - rp for t, rp in zip(translation, rotate_pivot)]
     cmds.setAttr(obj + ".translate", *new_translation, type="double3")
 
-
 def get_world_transform_data(obj):
-    """Get world transform data (translation, rotation, scale) of a given object.
+    """Get world transform matrix and pivot of a given object.
 
     Args:
         obj (str): Name of the source object.
 
     Returns:
-        dict: Dictionary with keys 'translation', 'rotation', and 'scale'.
+        dict: {
+            'matrix': list of 16 floats for the world matrix,
+            'rotatePivot': list of 3 floats for the world-space pivot
+        }
     """
     if not cmds.objExists(obj):
         raise RuntimeError("Object '{}' does not exist.".format(obj))
 
     transform_data = {
+        'matrix': cmds.xform(obj, q=True, ws=True, m=True),
         "translation": cmds.xform(obj, q=True, ws=True, t=True),
         "rotation": cmds.xform(obj, q=True, ws=True, rotation=True),
         "scale": cmds.xform(obj, q=True, ws=True, s=True),
@@ -1169,16 +1133,26 @@ def get_world_transform_data(obj):
 
 
 def set_world_transform_data(obj, transform_data):
-    """Set world transform data to a given object.
+    """Apply stored world matrix and pivot to a given object.
 
     Args:
         obj (str): Name of the target object.
-        transform_data (dict): Dictionary with keys 'translation',
-            'rotation', and 'scale'.
+        transform_data (dict): {
+            'matrix': list of 16 floats,
+            'rotatePivot': list of 3 floats
+        }
     """
     if not cmds.objExists(obj):
         raise RuntimeError("Object '{}' does not exist.".format(obj))
 
+    # matrix = transform_data.get('matrix')
+    # pivot = transform_data.get('rotatePivot')
+
+    if "matrix" in transform_data:
+        cmds.xform(obj, ws=True, m=transform_data["matrix"])
+        # reset rotatePivotTranslate to neutral value
+        cmds.setAttr(obj + ".rotatePivotTranslate", *[0,0,0], type="double3")
+    # re-apply the final position in world space
     if "translation" in transform_data:
         cmds.xform(
             obj,
@@ -1193,10 +1167,90 @@ def set_world_transform_data(obj, transform_data):
         v2 = vector.add_3Dvectors_list(transform_data["translation"], v1)
         cmds.xform(obj, ws=True, t=v2)
         apply_pivot_offset_to_translation(obj)
-    if "rotation" in transform_data:
-        cmds.xform(obj, ws=True, rotation=transform_data["rotation"])
-    if "scale" in transform_data:
-        # cmds.xform(obj, ws=True, s=transform_data["scale"])
-        apply_world_scale(obj, transform_data["scale"])
+    # if pivot:
+    #     # restore both rotate- and scale-pivot in world space
+    #     cmds.xform(obj, ws=True, rotatePivot=pivot)
+    #     cmds.xform(obj, ws=True, scalePivot=pivot)
 
 
+
+
+LOCAL_TRANSFORM_ATTRS = (
+    "offsetParentMatrix",
+    "rotateOrder",
+    "rotateAxis",
+    "jointOrient",
+    "translate",
+    "rotate",
+    "scale",
+    "segmentScaleCompensate",
+)
+
+
+def copy_local_transform(source, target, attrs=LOCAL_TRANSFORM_ATTRS):
+    """Copy the local transform setup of a node to another node.
+
+    Values are copied. Inputs that are not animation (e.g. a connected
+    offset parent matrix) are connected to the target too, so both nodes
+    get the same local matrix. Attributes missing on either node are
+    skipped (e.g. ``jointOrient`` on a transform).
+
+    Args:
+        source (str): Source transform or joint.
+        target (str): Target transform or joint.
+        attrs (tuple, optional): Attributes to copy.
+    """
+    # local import: anim_utils imports this module
+    from mgear.core import anim_utils
+
+    for attr in attrs:
+        if not cmds.attributeQuery(attr, node=source, exists=True):
+            continue
+        if not cmds.attributeQuery(attr, node=target, exists=True):
+            continue
+        source_plug = "{}.{}".format(source, attr)
+        target_plug = "{}.{}".format(target, attr)
+        inputs = cmds.listConnections(
+            source_plug, source=True, destination=False, plugs=True
+        )
+        if inputs and not anim_utils.is_anim_source(inputs[0].split(".")[0]):
+            cmds.connectAttr(inputs[0], target_plug, force=True)
+            continue
+        value = cmds.getAttr(source_plug)
+        if attr == "offsetParentMatrix":
+            cmds.setAttr(target_plug, value, type="matrix")
+        elif isinstance(value, list):
+            cmds.setAttr(target_plug, *value[0])
+        else:
+            cmds.setAttr(target_plug, value)
+
+
+def get_aim_matrix(position, aim, up):
+    """Return a world matrix at a position, X axis aiming at a point.
+
+    Y follows the up vector hint. When the up vector is parallel to the
+    aim, another world axis is used, so the matrix is always valid.
+
+    Args:
+        position (sequence): Position (MVector or 3 floats).
+        aim (sequence): Aim position (MVector or 3 floats).
+        up (sequence): Up vector hint (MVector or 3 floats).
+
+    Returns:
+        om2.MMatrix: The matrix (X: aim, Y: up, Z: X ^ Y).
+    """
+    position = om2.MVector(*position)
+    x = (om2.MVector(*aim) - position).normal()
+    up = om2.MVector(*up).normal()
+    if abs(x * up) > 0.99:
+        up = om2.MVector(0, 0, 1) if abs(x.z) < 0.9 else om2.MVector(0, 1, 0)
+    z = (x ^ up).normal()
+    y = (z ^ x).normal()
+    return om2.MMatrix(
+        (
+            (x.x, x.y, x.z, 0.0),
+            (y.x, y.y, y.z, 0.0),
+            (z.x, z.y, z.z, 0.0),
+            (position.x, position.y, position.z, 1.0),
+        )
+    )

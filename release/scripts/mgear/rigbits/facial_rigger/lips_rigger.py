@@ -2,7 +2,7 @@
 
 import json
 from functools import partial
-from mgear.core.six import string_types
+string_types = str
 
 import mgear.core.pyqt as gqt
 import mgear.pymaya as pm
@@ -784,7 +784,7 @@ def rig(edge_loop="",
 
         skinCluster = skin.getSkinCluster(objName)
         if not skinCluster:
-            skinCluster = pm.skinCluster(head_joint,
+            [skinCluster] = pm.skinCluster(head_joint,
                                          geo,
                                          tsb=True,
                                          nw=2,

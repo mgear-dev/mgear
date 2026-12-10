@@ -9,6 +9,7 @@ from functools import wraps
 import mgear.pymaya as pm
 import maya.cmds as cmds
 from mgear.pymaya import datatypes
+from mgear.pymaya.node import curve_form
 import json
 import maya.mel as mel
 
@@ -19,7 +20,7 @@ from mgear.core import applyop
 from mgear.core import utils
 from mgear.core import transform
 
-from .six import string_types
+string_types = str
 
 #############################################
 # CURVE
@@ -64,15 +65,16 @@ def addCurve(
     Arguments:
         parent (dagNode): Parent object.
         name (str): Name
-        points (list of float): points of the curve in a one dimension array
+        points (list of float | list of datatypes.Vector | list of om2.MPoint):
+            points of the curve in a one dimension array
             [point0X, point0Y, point0Z, 1, point1X, point1Y, point1Z, 1, ...].
         close (bool): True to close the curve.
-        degree (bool): 1 for linear curve, 3 for Cubic.
+        degree (int): 1 for linear curve, 3 for Cubic.
         m (matrix): Global transform.
         op (bool, optional): If True will add a curve that pass over the points
                             This is equivalent of using"editPoint " flag
 
-    No Longer Returned:
+    Returns:
         dagNode: The newly created curve.
     """
     # Check and convert only if the item is an MPoint
@@ -102,6 +104,67 @@ def addCurve(
         parent.addChild(node)
 
     return node
+
+
+def add_curve_shape(parent, points, close=False, degree=3, name=None, knots=None):
+    """Create a NurbsCurve shape directly under an existing transform.
+
+    The shape matches the one ``addCurve`` creates for the same points,
+    close and degree, but no transform is created, reparented or deleted.
+    Use it to build icons made of several curves under one transform.
+    Undoable.
+
+    Args:
+        parent (str or dagNode): The transform to add the shape to.
+        points (list of float | list of datatypes.Vector | list of om2.MPoint):
+            Points of the curve in the parent's object space.
+        close (bool, optional): True to create a periodic curve.
+        degree (int, optional): 1 for linear curve, 3 for cubic.
+        name (str, optional): Shape name. Defaults to Maya's
+            ``<parent>Shape`` naming.
+        knots (list of float, optional): Knot vector, e.g. from stored
+            curve data. The points are then used as given: a periodic curve
+            must already repeat its first ``degree`` points at the end.
+            Defaults to the knots ``addCurve`` uses.
+
+    Returns:
+        str: Long name of the new shape.
+    """
+    points = [(p[0], p[1], p[2]) for p in points]
+    form = 2 if close else 0
+    if knots is not None:
+        knots = list(knots)
+    elif close:
+        points.extend(points[:degree])
+        knots = list(range(len(points) + degree - 1))
+    else:
+        # cmds.curve default knots: end knots repeated ``degree`` times
+        last = len(points) - degree
+        knots = [0] * degree + list(range(1, last)) + [last] * degree
+    parent_name = parent if isinstance(parent, str) else parent.longName()
+    shape = cmds.createNode(
+        "nurbsCurve",
+        parent=parent_name,
+        name=name or parent_name.split("|")[-1] + "Shape",
+        skipSelect=True,
+    )
+    cmds.setAttr(
+        shape + ".cached",
+        degree,
+        len(points) - degree,
+        form,
+        False,
+        3,
+        knots,
+        len(knots),
+        len(points),
+        *points,
+        type="nurbsCurve"
+    )
+    if parent_name.startswith("|"):
+        # the parent is a long name, no need to ask Maya
+        return parent_name + "|" + shape.split("|")[-1]
+    return cmds.ls(shape, long=True)[0]
 
 
 def createCurveFromOrderedEdges(
@@ -365,7 +428,146 @@ def findLenghtFromParam(crv, param):
     return uLength
 
 
+def get_length_ratio_at_point(crv, point):
+    """Get where the closest curve point to a position is, along the length.
+
+    Args:
+        crv (str or dagNode): Curve transform or shape.
+        point (tuple): World position.
+
+    Returns:
+        float: Length from the curve start to the closest point, divided by
+            the curve length: 0 at the start, 1 at the end.
+    """
+    curve_fn = om2.MFnNurbsCurve(utils.get_dag_path(str(crv)))
+    point = om2.MPoint(point[0], point[1], point[2])
+    _, param = curve_fn.closestPoint(point, space=om2.MSpace.kWorld)
+    length = curve_fn.length()
+    return curve_fn.findLengthFromParam(param) / length if length else 0.0
+
+
 # ========================================
+
+
+def getCurveInfo(curve):
+    """Get curve information including CVs, degree, and knots using OpenMaya API.
+
+    This function provides reliable curve information using OpenMaya API v2,
+    which handles edge cases better than cmds queries.
+
+    Args:
+        curve (str): Name of the curve transform or shape.
+
+    Returns:
+        dict: Dictionary with curve information, or None if failed.
+            Keys:
+                - shape (str): Curve shape name
+                - degree (int): Curve degree
+                - spans (int): Number of spans
+                - num_cvs (int): Number of control vertices
+                - cvs (list): List of CV positions as [x, y, z]
+                - knots (list): Full knot vector
+                - min_param (float): Minimum parameter value
+                - max_param (float): Maximum parameter value
+
+    Example:
+        >>> info = getCurveInfo("curve1")
+        >>> print(info["degree"])
+        3
+        >>> print(info["num_cvs"])
+        8
+    """
+    if not curve or not cmds.objExists(curve):
+        cmds.warning("Curve does not exist: {}".format(curve))
+        return None
+
+    curve_shape = None
+    node_type = cmds.nodeType(curve)
+
+    if node_type == "nurbsCurve":
+        curve_shape = curve
+    elif node_type == "transform":
+        shapes = cmds.listRelatives(
+            curve, shapes=True, type="nurbsCurve", fullPath=True
+        )
+        if shapes:
+            curve_shape = shapes[0]
+    else:
+        shapes = cmds.listRelatives(curve, shapes=True, fullPath=True)
+        if shapes:
+            for shape in shapes:
+                if cmds.nodeType(shape) == "nurbsCurve":
+                    curve_shape = shape
+                    break
+
+    if not curve_shape:
+        cmds.warning("Could not find nurbsCurve shape for: {}".format(curve))
+        return None
+
+    try:
+        # Use OpenMaya API v2 for reliable curve info retrieval
+        sel_list = om2.MSelectionList()
+        sel_list.add(curve_shape)
+        dag_path = sel_list.getDagPath(0)
+        curve_fn = om2.MFnNurbsCurve(dag_path)
+
+        degree = curve_fn.degree
+        num_cvs = curve_fn.numCVs
+        spans = curve_fn.numSpans
+
+        # Get CVs in world space
+        cvs = []
+        cv_positions = curve_fn.cvPositions(om2.MSpace.kWorld)
+        for i in range(num_cvs):
+            pos = cv_positions[i]
+            cvs.append([pos.x, pos.y, pos.z])
+
+        # Get parameter range
+        min_param = curve_fn.knotDomain[0]
+        max_param = curve_fn.knotDomain[1]
+
+        # Get knots from Maya
+        # MFnNurbsCurve.knots() returns n + p - 1 knots
+        # Full knot vector should have n + p + 1 knots
+        maya_knots = list(curve_fn.knots())
+        expected_length = num_cvs + degree + 1
+
+        if len(maya_knots) == num_cvs + degree - 1:
+            # Add the missing endpoint knots
+            knots = [maya_knots[0]] + maya_knots + [maya_knots[-1]]
+        elif len(maya_knots) == expected_length:
+            knots = maya_knots
+        else:
+            # Build uniform knot vector as fallback
+            print(
+                "Building uniform knot vector. Maya returned {} knots, "
+                "expected {}".format(len(maya_knots), expected_length)
+            )
+            knots = []
+            for i in range(expected_length):
+                if i <= degree:
+                    knots.append(min_param)
+                elif i >= num_cvs:
+                    knots.append(max_param)
+                else:
+                    t = (i - degree) / float(spans)
+                    knots.append(min_param + t * (max_param - min_param))
+
+        return {
+            "shape": curve_shape,
+            "degree": degree,
+            "spans": spans,
+            "num_cvs": num_cvs,
+            "cvs": cvs,
+            "knots": knots,
+            "min_param": min_param,
+            "max_param": max_param,
+        }
+    except Exception as e:
+        cmds.warning(
+            "Error getting curve info for {}: {}".format(curve_shape, str(e))
+        )
+        return None
 
 
 def get_color(node):
@@ -377,15 +579,12 @@ def get_color(node):
     Returns:
         TYPE: Description
     """
-    shp = node.getShape()
-    if shp:
-        if shp.overrideRGBColors.get():
-            color = shp.overrideColorRGB.get()
-            color = [color.x, color.y, color.z]
-        else:
-            color = shp.overrideColor.get()
-
-        return color
+    shapes = cmds.listRelatives(str(node), shapes=True, fullPath=True)
+    if shapes:
+        shp = shapes[0]
+        if cmds.getAttr(shp + ".overrideRGBColors"):
+            return list(cmds.getAttr(shp + ".overrideColorRGB")[0])
+        return cmds.getAttr(shp + ".overrideColor")
 
 
 @utils.one_undo
@@ -398,19 +597,28 @@ def set_color(node, color):
 
 
     """
-    # on Maya version.
-    # version = mgear.core.getMayaver()
+    set_shapes_color(
+        cmds.listRelatives(str(node), shapes=True, fullPath=True) or [], color
+    )
 
-    if isinstance(color, int):
 
-        for shp in node.listRelatives(shapes=True):
-            shp.setAttr("overrideEnabled", True)
-            shp.setAttr("overrideColor", color)
-    else:
-        for shp in node.listRelatives(shapes=True):
-            shp.overrideEnabled.set(1)
-            shp.overrideRGBColors.set(1)
-            shp.overrideColorRGB.set(color[0], color[1], color[2])
+def set_shapes_color(shapes, color):
+    """Set the override color of shapes.
+
+    Same as ``set_color`` for a list of shapes, without an undo chunk of its
+    own, so icons can color some of their shapes or all of them at once.
+
+    Args:
+        shapes (list of str): The shape names.
+        color (int or list of float): The color in index base or RGB.
+    """
+    for shp in shapes:
+        cmds.setAttr(shp + ".overrideEnabled", True)
+        if isinstance(color, int):
+            cmds.setAttr(shp + ".overrideColor", color)
+        else:
+            cmds.setAttr(shp + ".overrideRGBColors", True)
+            cmds.setAttr(shp + ".overrideColorRGB", color[0], color[1], color[2])
 
 
 # ========================================
@@ -432,22 +640,21 @@ def collect_curve_shapes(crv, rplStr=["", ""]):
     """
     shapes_names = []
     shapesDict = {}
-    for shape in crv.getShapes():
-        shapes_names.append(shape.name().replace(rplStr[0], rplStr[1]))
-        c_form = shape.form()
-        degree = shape.degree()
-        knots = list(shape.getKnots())
-        form = c_form.key
-        form_id = c_form.index
-        pnts = [[cv.x, cv.y, cv.z] for cv in shape.getCVs(space="object")]
-        lineWidth = shape.lineWidth.get()
-        shapesDict[shape.name()] = {
-            "points": pnts,
-            "degree": degree,
+    for shape in cmds.listRelatives(str(crv), shapes=True, fullPath=True) or []:
+        dag_path = utils.get_dag_path(shape)
+        fn_curve = om2.MFnNurbsCurve(dag_path)
+        shape_name = dag_path.partialPathName()
+        shapes_names.append(shape_name.replace(rplStr[0], rplStr[1]))
+        form_id, form = curve_form(fn_curve.form)
+        shapesDict[shape_name] = {
+            "points": [
+                [cv.x, cv.y, cv.z] for cv in fn_curve.cvPositions(om2.MSpace.kObject)
+            ],
+            "degree": fn_curve.degree,
             "form": form,
             "form_id": form_id,
-            "knots": knots,
-            "line_width": lineWidth,
+            "knots": list(fn_curve.knots()),
+            "line_width": cmds.getAttr(shape + ".lineWidth"),
         }
 
     return shapesDict, shapes_names
@@ -609,6 +816,9 @@ def create_curve_from_data_by_name(
         first_shape = first_shape[0]
         # clean old shapes
         pm.delete(first_shape.listRelatives(shapes=True))
+    # we dont use replace in order to support multiple shapes
+    nsh = crv.replace(rplStr[0], rplStr[1]).replace("Shape", "")
+    extra_shapes = 0
     for sh in crv_dict["shapes_names"]:
         points = shp_dict[sh]["points"]
         form = shp_dict[sh]["form"]
@@ -622,29 +832,37 @@ def create_curve_from_data_by_name(
         else:
             close = False
 
-        # we dont use replace in order to support multiple shapes
-        nsh = crv.replace(rplStr[0], rplStr[1])
-        obj = pm.curve(
-            name=nsh.replace("Shape", ""),
-            point=points,
-            periodic=close,
-            degree=degree,
-            knot=knots,
-        )
-        set_color(obj, color)
         # check for backwards compatibility
-        if "line_width" in shp_dict[sh].keys():
-            lineWidth = shp_dict[sh]["line_width"]
-            set_thickness(obj, lineWidth)
+        line_width = shp_dict[sh].get("line_width")
 
         # handle multiple shapes in the same transform
         if not first_shape:
-            first_shape = obj
+            first_shape = pm.curve(
+                name=nsh,
+                point=points,
+                periodic=close,
+                degree=degree,
+                knot=knots,
+            )
             first_shape.setTransformation(crv_transform)
+            shape = cmds.listRelatives(
+                first_shape.longName(), shapes=True, fullPath=True
+            )[0]
         else:
-            for extra_shp in obj.listRelatives(shapes=True):
-                first_shape.addChild(extra_shp, add=True, shape=True)
-                pm.delete(obj)
+            # extra shapes are named like the temporary curves they were
+            # made from before: <name>1Shape, <name>2Shape...
+            extra_shapes += 1
+            shape = add_curve_shape(
+                first_shape,
+                points,
+                close,
+                degree,
+                name="{}{}Shape".format(nsh, extra_shapes),
+                knots=knots,
+            )
+        set_shapes_color([shape], color)
+        if line_width is not None:
+            cmds.setAttr(shape + ".lineWidth", line_width)
 
     if rebuildHierarchy:
         crv_parenting(data, crv, rplStr, model)
@@ -739,7 +957,7 @@ def update_curve_from_data(data, rplStr=["", ""]):
             )
             set_color(obj, color)
             # check for backwards compatibility
-            if "line_width" in shp_dict[sh].keys():
+            if "line_width" in shp_dict[sh]:
                 lineWidth = shp_dict[sh]["line_width"]
                 set_thickness(obj, lineWidth)
 
@@ -1204,3 +1422,78 @@ def add_linear_skinning_to_curve(curve_name, joint_list):
             )
 
     return skin_cluster
+
+
+# ========================================
+# Shape copy helpers
+# ========================================
+
+
+CURVE_DISPLAY_ATTRS = (
+    "overrideEnabled",
+    "overrideDisplayType",
+    "overrideRGBColors",
+    "overrideColor",
+    "overrideColorR",
+    "overrideColorG",
+    "overrideColorB",
+    "overrideColorA",
+    "lineWidth",
+    "alwaysDrawOnTop",
+)
+
+
+def create_curve_shape_under(src_shape_path, dst_xform_path):
+    """Build an independent NurbsCurve shape under ``dst_xform_path``
+    that is a geometry-level copy of ``src_shape_path``, using the
+    OpenMaya API directly.
+
+    Bypasses ``cmds.duplicate`` entirely -- there is no temporary
+    transform to delete and no descendant hierarchy to walk, so the
+    cost is constant per shape regardless of where the source lives
+    in the DAG. The result is independent of any instancing on the
+    source.
+
+    Args:
+        src_shape_path (str): Full DAG path to a NurbsCurve shape.
+        dst_xform_path (str): Full DAG path to the parent transform.
+
+    Returns:
+        str: Full DAG path of the newly created shape.
+    """
+    src_curve = om2.MFnNurbsCurve(utils.get_dag_path(src_shape_path))
+
+    dst_sel = om2.MSelectionList()
+    dst_sel.add(dst_xform_path)
+    dst_obj = dst_sel.getDependNode(0)
+
+    new_curve = om2.MFnNurbsCurve()
+    new_obj = new_curve.create(
+        src_curve.cvPositions(om2.MSpace.kObject),
+        src_curve.knots(),
+        src_curve.degree,
+        src_curve.form,
+        False,  # create2D
+        True,  # rational
+        dst_obj,
+    )
+    return om2.MFnDagNode(new_obj).fullPathName()
+
+
+def copy_curve_display_attrs(src_shape, dst_shape):
+    """Best-effort copy of curve display attributes (color, line
+    width, override flags) from ``src_shape`` to ``dst_shape``. The
+    set of attributes copied is :data:`CURVE_DISPLAY_ATTRS`.
+
+    Missing or locked attributes are skipped silently so the copy
+    succeeds even if the source has unusual attribute state.
+
+    Args:
+        src_shape (str): Path to the source shape.
+        dst_shape (str): Path to the destination shape.
+    """
+    for attr in CURVE_DISPLAY_ATTRS:
+        try:
+            cmds.setAttr(dst_shape + "." + attr, cmds.getAttr(src_shape + "." + attr))
+        except (RuntimeError, ValueError):
+            pass
