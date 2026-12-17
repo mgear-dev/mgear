@@ -20,6 +20,9 @@ from mgear.core import node
 log = logging.getLogger("mgear.rigbits.proxySlicer")
 
 TRANSFORM_ATTRS = (
+    "translate",
+    "rotate",
+    "scale",
     "translateX",
     "translateY",
     "translateZ",
