@@ -1699,15 +1699,23 @@ class HelperSlots(object):
             listWidget.takeItem(0)
 
         for item in items:
-            if len(item.name().split("|")) != 1:
-                pm.displayWarning(
-                    "Not valid obj: %s, name is not unique." % item.name()
-                )
-                continue
-
-            if item.name() not in itemsList:
+            # name() returns a DAG path when the short name is not unique,
+            # e.g. a guide locator that shares its name with a rig node.
+            # References are stored and resolved by short name (getLocalName),
+            # so keep guide objects and store their short name.
+            item_name = item.name()
+            if len(item_name.split("|")) != 1:
                 if item.hasAttr("isGearGuide"):
-                    listWidget.addItem(item.name())
+                    item_name = item_name.split("|")[-1]
+                else:
+                    pm.displayWarning(
+                        "Not valid obj: %s, name is not unique." % item.name()
+                    )
+                    continue
+
+            if item_name not in itemsList:
+                if item.hasAttr("isGearGuide"):
+                    listWidget.addItem(item_name)
 
                 else:
                     pm.displayWarning(
