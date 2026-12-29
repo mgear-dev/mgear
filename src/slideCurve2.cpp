@@ -169,6 +169,12 @@ MStatus mgear_slideCurve2::deform( MDataBlock& data, MItGeometry& iter, const MM
     // Init -----------------------------------------------------------
     double mstCrvLength = crv.length();
 
+    // A zero-length master curve would divide by zero below and pass NaN to
+    // findParamFromLength, which can hang Maya. Leave the points unchanged.
+    if (!(mstCrvLength > 1e-9) || !std::isfinite(mstCrvLength)) {
+        return MS::kSuccess;
+    }
+
     int slvPointCount = iter.exactCount(); // Can we use .count() ?
     int mstPointCount = crv.numCVs();
 
